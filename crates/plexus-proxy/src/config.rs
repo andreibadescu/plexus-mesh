@@ -23,6 +23,8 @@ pub struct Config {
     pub route_tables: HashMap<String, Arc<RouteTable>>,
     pub clusters: HashMap<String, Arc<ClusterCfg>>,
     pub outbound: HashMap<SocketAddr, OutboundTarget>,
+    /// Meshed pod addresses and the SPIFFE IDs they may present.
+    pub mesh_endpoints: HashMap<SocketAddr, Vec<String>>,
     pub inbound: InboundCfg,
 }
 
@@ -286,6 +288,15 @@ impl TryFrom<pb::ProxyConfig> for Config {
             outbound.insert(addr, target);
         }
 
+        let mut mesh_endpoints = HashMap::new();
+        for e in pc.mesh_endpoints {
+            let addr = socket("mesh endpoint", &e.address, e.port)?;
+            if e.identities.is_empty() {
+                return err(format!("mesh endpoint {addr}: no identities"));
+            }
+            mesh_endpoints.insert(addr, e.identities);
+        }
+
         let inbound = pc.inbound.map_or_else(InboundCfg::default, |i| InboundCfg {
             mtls_mode: if i.mtls_mode() == pb::MtlsMode::Strict {
                 MtlsMode::Strict
@@ -300,6 +311,7 @@ impl TryFrom<pb::ProxyConfig> for Config {
             route_tables,
             clusters,
             outbound,
+            mesh_endpoints,
             inbound,
         })
     }

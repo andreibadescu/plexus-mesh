@@ -315,6 +315,22 @@ pub fn proxy_config(mesh: &Mesh, node_id: &str, namespace: &str) -> pb::ProxyCon
     }
     outbound.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
 
+    let mut mesh_endpoints: BTreeMap<(String, u32), BTreeSet<String>> = BTreeMap::new();
+    for svc in &mesh.services {
+        for e in &svc.endpoints {
+            let (Some(sa), true) = (&e.service_account, e.mesh) else {
+                continue;
+            };
+            let id = SpiffeId::new(&mesh.settings.trust_domain, &svc.namespace, sa).to_string();
+            for sp in &svc.ports {
+                mesh_endpoints
+                    .entry((e.address.to_string(), u32::from(e.target_port(sp))))
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+    }
+
     let mut listeners = Vec::new();
     if mesh.settings.capture {
         listeners.push(pb::Listener {
@@ -385,6 +401,14 @@ pub fn proxy_config(mesh: &Mesh, node_id: &str, namespace: &str) -> pb::ProxyCon
             .collect(),
         clusters: clusters.into_values().collect(),
         outbound_services: outbound,
+        mesh_endpoints: mesh_endpoints
+            .into_iter()
+            .map(|((address, port), ids)| pb::MeshEndpoint {
+                address,
+                port,
+                identities: ids.into_iter().collect(),
+            })
+            .collect(),
         inbound: Some(pb::InboundPolicy {
             mtls_mode: match mesh.settings.mtls_mode {
                 MtlsMode::Strict => pb::MtlsMode::Strict,
@@ -501,6 +525,14 @@ proxies:
         let local = proxy_config(&m, "client", "demo");
         assert_eq!(local.listeners.len(), 1);
         assert_eq!(local.outbound_services.len(), 2);
+        // Only the endpoint with a sidecar is a mesh endpoint.
+        assert_eq!(local.mesh_endpoints.len(), 1);
+        assert_eq!(local.mesh_endpoints[0].address, "10.0.0.1");
+        assert_eq!(local.mesh_endpoints[0].port, 9080);
+        assert_eq!(
+            local.mesh_endpoints[0].identities,
+            ["spiffe://cluster.local/ns/demo/sa/echo"]
+        );
         assert_eq!(local.inbound.unwrap().mtls_mode(), pb::MtlsMode::Strict);
         m.settings.capture = true;
         let sidecar = proxy_config(&m, "web-1.demo", "demo");

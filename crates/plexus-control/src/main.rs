@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use plexus_control::model::MtlsMode;
-use plexus_control::{KubeOptions, LocalOptions};
+use plexus_control::{KubeOptions, Listeners, LocalOptions};
 use tokio::net::TcpListener;
 
 /// plexus-mesh control plane.
@@ -30,8 +30,12 @@ enum Command {
 struct Common {
     #[arg(long, env = "PLEXUS_GRPC_ADDR", default_value = "0.0.0.0:15010")]
     grpc_addr: SocketAddr,
+    /// Readiness and metrics.
     #[arg(long, env = "PLEXUS_DEBUG_ADDR", default_value = "0.0.0.0:15014")]
     debug_addr: SocketAddr,
+    /// Also the connected-proxy list; keep it on localhost.
+    #[arg(long, env = "PLEXUS_ADMIN_ADDR", default_value = "127.0.0.1:15015")]
+    admin_addr: SocketAddr,
     /// Longest workload certificate lifetime in seconds.
     #[arg(long, env = "PLEXUS_MAX_CERT_TTL", default_value_t = 86_400)]
     max_cert_ttl: u64,
@@ -97,6 +101,14 @@ async fn bind(addr: SocketAddr) -> Result<TcpListener> {
         .with_context(|| format!("bind {addr}"))
 }
 
+async fn listeners(c: &Common) -> Result<Listeners> {
+    Ok(Listeners {
+        grpc: bind(c.grpc_addr).await?,
+        debug: bind(c.debug_addr).await?,
+        admin: bind(c.admin_addr).await?,
+    })
+}
+
 async fn run(cmd: Command) -> Result<()> {
     match cmd {
         Command::Crds => {
@@ -104,10 +116,7 @@ async fn run(cmd: Command) -> Result<()> {
             Ok(())
         }
         Command::Local(a) => {
-            let (grpc, debug) = (
-                bind(a.common.grpc_addr).await?,
-                bind(a.common.debug_addr).await?,
-            );
+            let l = listeners(&a.common).await?;
             plexus_control::run_local(
                 LocalOptions {
                     mesh_file: a.mesh_file,
@@ -117,18 +126,13 @@ async fn run(cmd: Command) -> Result<()> {
                     max_cert_ttl: Duration::from_secs(a.common.max_cert_ttl),
                     poll: Duration::from_secs(1),
                 },
-                grpc,
-                debug,
+                l,
             )
             .await
         }
         Command::Kubernetes(a) => {
             let grpc_port = a.common.grpc_addr.port();
-            let (grpc, debug, webhook) = (
-                bind(a.common.grpc_addr).await?,
-                bind(a.common.debug_addr).await?,
-                bind(a.webhook_addr).await?,
-            );
+            let (l, webhook) = (listeners(&a.common).await?, bind(a.webhook_addr).await?);
             plexus_control::run_kubernetes(
                 KubeOptions {
                     namespace: a.namespace,
@@ -145,8 +149,7 @@ async fn run(cmd: Command) -> Result<()> {
                     webhook_config: a.webhook_config,
                     grpc_port,
                 },
-                grpc,
-                debug,
+                l,
                 webhook,
             )
             .await

@@ -23,11 +23,20 @@ tokens:
   - { token: web-token, namespace: shop, serviceAccount: web }
 ";
 
+/// A free port for config-declared listeners. Ports come from a per-process
+/// counter in 20000-29999, below the ephemeral ranges of Linux and macOS, so
+/// neither parallel tests nor outgoing connections can take them meanwhile.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .expect("free port")
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let base = 20_000 + (std::process::id() % 20) * 500;
+    for _ in 0..10_000 {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed) % 10_000;
+        let port = u16::try_from(20_000 + (base - 20_000 + offset) % 10_000).expect("port");
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port in 20000-29999")
 }
 
 pub fn local(port: u16) -> SocketAddr {
@@ -57,6 +66,8 @@ pub struct Mesh {
     pub dir: PathBuf,
     pub grpc_port: u16,
     pub debug: SocketAddr,
+    /// Localhost admin port with `/debug/proxies`.
+    pub admin: SocketAddr,
     pub root_pem: String,
     max_cert_ttl: Duration,
     control: Option<Control>,
@@ -97,6 +108,7 @@ impl Mesh {
             dir,
             grpc_port: free_port(),
             debug: local(0),
+            admin: local(0),
             root_pem: String::new(),
             max_cert_ttl: Duration::from_secs(3600),
             control: None,
@@ -130,9 +142,12 @@ impl Mesh {
         }
         let grpc = grpc.context("rebind control plane port")?;
         let debug = std::net::TcpListener::bind(local(0))?;
+        let admin = std::net::TcpListener::bind(local(0))?;
         self.debug = debug.local_addr()?;
+        self.admin = admin.local_addr()?;
         grpc.set_nonblocking(true)?;
         debug.set_nonblocking(true)?;
+        admin.set_nonblocking(true)?;
         let opts = plexus_control::LocalOptions {
             mesh_file: self.dir.join("mesh.yaml"),
             tokens_file: self.dir.join("tokens.yaml"),
@@ -154,9 +169,12 @@ impl Mesh {
             };
             rt.block_on(async move {
                 let run = async {
-                    let grpc = TcpListener::from_std(grpc)?;
-                    let debug = TcpListener::from_std(debug)?;
-                    plexus_control::run_local(opts, grpc, debug).await
+                    let listeners = plexus_control::Listeners {
+                        grpc: TcpListener::from_std(grpc)?,
+                        debug: TcpListener::from_std(debug)?,
+                        admin: TcpListener::from_std(admin)?,
+                    };
+                    plexus_control::run_local(opts, listeners).await
                 };
                 tokio::select! {
                     r = run => if let Err(e) = r {
@@ -201,7 +219,7 @@ impl Mesh {
     }
 
     pub async fn proxies(&self) -> serde_json::Value {
-        let r = plexus_echo::get(self.debug, "localhost", "/debug/proxies", &[])
+        let r = plexus_echo::get(self.admin, "localhost", "/debug/proxies", &[])
             .await
             .expect("debug endpoint");
         serde_json::from_str(&r.body).expect("json")

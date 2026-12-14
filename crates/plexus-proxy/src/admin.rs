@@ -29,6 +29,17 @@ pub struct AppProbe {
     /// Only check that the port accepts connections.
     #[serde(default)]
     pub tcp: bool,
+    /// Host header to send; defaults to the probed address.
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<ProbeHeader>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ProbeHeader {
+    pub name: String,
+    pub value: String,
 }
 
 pub type AppProbes = HashMap<String, AppProbe>;
@@ -48,10 +59,14 @@ async fn app_probe(p: &AppProbe) -> StatusCode {
             .await
             .ok()?;
         tokio::spawn(conn);
-        let req = Request::get(p.path.as_deref().unwrap_or("/"))
-            .header(http::header::HOST, addr.to_string())
-            .body(http_body_util::Empty::<Bytes>::new())
-            .ok()?;
+        let mut req = Request::get(p.path.as_deref().unwrap_or("/")).header(
+            http::header::HOST,
+            p.host.clone().unwrap_or_else(|| addr.to_string()),
+        );
+        for h in &p.headers {
+            req = req.header(h.name.as_str(), h.value.as_str());
+        }
+        let req = req.body(http_body_util::Empty::<Bytes>::new()).ok()?;
         Some(sender.send_request(req).await.ok()?.status())
     };
     match tokio::time::timeout(APP_PROBE_TIMEOUT, check).await {

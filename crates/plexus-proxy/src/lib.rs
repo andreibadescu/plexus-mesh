@@ -45,6 +45,8 @@ pub struct ProxyState {
     pub certs: Arc<CertStore>,
     pub(crate) inbound_tls: Arc<ServerConfig>,
     listeners: tokio::sync::Mutex<HashMap<SocketAddr, Running>>,
+    /// Client TLS configs by allowed identities; the certificate is read per handshake.
+    client_tls: std::sync::Mutex<HashMap<Vec<String>, Arc<rustls::ClientConfig>>>,
     ready: AtomicBool,
 }
 
@@ -59,8 +61,23 @@ impl ProxyState {
             inbound_tls: plexus_identity::server_config(&certs)?,
             certs,
             listeners: tokio::sync::Mutex::new(HashMap::new()),
+            client_tls: std::sync::Mutex::new(HashMap::new()),
             ready: AtomicBool::new(false),
         }))
+    }
+
+    /// Mesh mTLS client config accepting only `identities`.
+    pub fn client_tls(&self, identities: &[String]) -> Result<Arc<rustls::ClientConfig>> {
+        let mut cache = self
+            .client_tls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(c) = cache.get(identities) {
+            return Ok(c.clone());
+        }
+        let c = plexus_identity::client_config(&self.certs, identities.to_vec())?;
+        cache.insert(identities.to_vec(), c.clone());
+        Ok(c)
     }
 
     pub fn is_ready(&self) -> bool {

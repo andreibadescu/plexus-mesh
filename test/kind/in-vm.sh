@@ -25,6 +25,18 @@ chmod +x kind kubectl
 PATH=$PWD:$PATH
 export PATH
 
+# Capture setup must be repeatable: run init-iptables twice in a scratch netns.
+docker load -q -i images.tar
+docker rm -f plexus-netns >/dev/null 2>&1 || true
+docker run -d --name plexus-netns --network none plexus-echo:dev serve >/dev/null
+for _ in 1 2; do
+    docker run --rm --network container:plexus-netns --cap-add NET_ADMIN --cap-add NET_RAW --user 0 \
+        plexus-proxy:dev init-iptables --exclude-inbound-ports 8081
+done
+docker run --rm --network container:plexus-netns --cap-add NET_ADMIN --cap-add NET_RAW --user 0 \
+    --entrypoint iptables-save plexus-proxy:dev -t nat > iptables-twice.txt
+docker rm -f plexus-netns >/dev/null
+
 kind create cluster --name plexus --image "${node_image}" --wait 180s
 kind load image-archive images.tar --name plexus
 
@@ -114,12 +126,8 @@ mesh_mtls() {
     ok=$(echo "${out}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
     [ "${ok}" -eq 20 ] || return 1
     pod=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].metadata.name}')
-    kubectl -n demo port-forward "pod/${pod}" 25000:15000 >/dev/null 2>&1 &
-    pf=$!
-    sleep 2
-    stats=$(curl -fsS http://127.0.0.1:25000/stats/prometheus || true)
-    kill "${pf}" 2>/dev/null || true
-    line=$(echo "${stats}" | grep 'plexus_tcp_connections_total' | grep 'mtls="true"' |
+    metrics=$(stats "${pod}")
+    line=$(echo "${metrics}" | grep 'plexus_tcp_connections_total' | grep 'mtls="true"' |
         grep 'peer_identity="spiffe://cluster.local/ns/demo/sa/client"' || true)
     echo "  ${line}"
     [ -n "${line}" ]
@@ -129,6 +137,43 @@ outsider_rejected() {
     out=$(tally outside outsider http://echo.demo:8080/ --count 5)
     echo "${out}" | sed 's/^/  /'
     [ "${out}" = "5 error" ]
+}
+
+stats() {
+    pod=$1
+    kubectl -n demo port-forward "pod/${pod}" 25000:15000 >/dev/null 2>&1 &
+    pf=$!
+    sleep 2
+    curl -fsS http://127.0.0.1:25000/stats/prometheus || true
+    kill "${pf}" 2>/dev/null || true
+    wait "${pf}" 2>/dev/null || true
+}
+
+client_peer_count() {
+    stats "$1" | grep 'plexus_tcp_connections_total' | grep 'mtls="true"' |
+        grep 'peer_identity="spiffe://cluster.local/ns/demo/sa/client"' | awk '{ n += $2 } END { print n + 0 }'
+}
+
+pod_ip_mtls() {
+    pod=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].metadata.name}')
+    before=$(client_peer_count "${pod}")
+    out=$(tally demo client http://echo-headless.demo:8080/ --count 3)
+    echo "${out}" | sed 's/^/  /'
+    after=$(client_peer_count "${pod}")
+    echo "  mTLS connections from sa/client on ${pod}: ${before} -> ${after}"
+    [ "${out}" = "3 200 v1" ] && [ "${after}" -ge "$((before + 3))" ]
+}
+
+iptables_twice() {
+    bad=0
+    for rule in '-A PREROUTING -p tcp -j PLEXUS_INBOUND' '-A OUTPUT -p tcp -j PLEXUS_OUTPUT' \
+        '-A PLEXUS_INBOUND -p tcp.* --dport 8081 -j RETURN' '-A PLEXUS_OUTPUT -j PLEXUS_REDIRECT'; do
+        n=$(grep -c -- "${rule}" iptables-twice.txt || true)
+        echo "  ${n}x ${rule}"
+        [ "${n}" -eq 1 ] || bad=1
+    done
+    [ "${bad}" -eq 0 ] || sed 's/^/    /' iptables-twice.txt
+    [ "${bad}" -eq 0 ]
 }
 
 passthrough() {
@@ -145,6 +190,8 @@ check 'TrafficRoute splits traffic in kind' split
 check 'Mesh pod reaches mesh service over mTLS in kind' mesh_mtls
 check 'Non-mesh pod is rejected in STRICT mode' outsider_rejected
 check 'Unknown captured destination passes through' passthrough
+check 'Meshed client reaches a meshed pod by IP over mTLS' pod_ip_mtls
+check 'Running init-iptables twice adds each jump once' iptables_twice
 
 echo "passed=${passed} failed=${failed}"
 if [ "${failed}" -ne 0 ]; then

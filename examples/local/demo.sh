@@ -18,7 +18,7 @@ export RUST_LOG
 "${bin}/plexus-echo" serve --addr 127.0.0.1:19081 --name v1 &
 "${bin}/plexus-echo" serve --addr 127.0.0.1:19082 --name v2 &
 "${bin}/plexus-control" local --mesh-file "${here}/mesh.yaml" --tokens-file "${here}/tokens.yaml" \
-    --ca-dir "${work}/ca" --grpc-addr 127.0.0.1:15010 --debug-addr 127.0.0.1:15014 &
+    --ca-dir "${work}/ca" --grpc-addr 127.0.0.1:15010 --debug-addr 127.0.0.1:15014 --admin-addr 127.0.0.1:15015 &
 i=0
 until [ -s "${work}/ca/root.pem" ]; do
     i=$((i + 1)); [ "${i}" -lt 100 ] || { echo 'control plane did not start' >&2; exit 1; }
@@ -50,5 +50,5 @@ echo '== Client proxy metrics'
 echo '== Peer identities seen by the v1 server proxy'
 "${bin}/plexus-echo" get http://127.0.0.1:15300/stats/prometheus | grep '^plexus_tcp_connections_total'
 echo '== Connected proxies (control plane)'
-"${bin}/plexus-echo" get http://127.0.0.1:15014/debug/proxies
+"${bin}/plexus-echo" get http://127.0.0.1:15015/debug/proxies
 echo

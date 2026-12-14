@@ -46,6 +46,15 @@ message ProxyConfig {
   repeated Cluster clusters = 3;
   repeated OutboundService outbound_services = 4;
   InboundPolicy inbound = 5;
+  // Meshed pod addresses; captured connections to them use mesh mTLS at L4.
+  repeated MeshEndpoint mesh_endpoints = 6;
+}
+
+message MeshEndpoint {
+  string address = 1;
+  uint32 port = 2;
+  // SPIFFE IDs the pod may present.
+  repeated string identities = 3;
 }
 
 enum Protocol {

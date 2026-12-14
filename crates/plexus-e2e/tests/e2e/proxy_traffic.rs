@@ -479,6 +479,8 @@ async fn app_probes_run_through_health_port() {
         port,
         path: Some("/ready".into()),
         tcp,
+        host: None,
+        headers: Vec::new(),
     };
     opts.app_probes.insert(
         "/app-health/app/readiness".into(),
@@ -509,4 +511,39 @@ async fn app_probes_run_through_health_port() {
         "admin paths stay off the health port"
     );
     assert_eq!(app.stats.requests.load(Ordering::Relaxed), 1);
+}
+
+/// Scenario: Probe host and headers reach the application
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_host_and_headers_reach_the_application() {
+    let app = plexus_echo::start("app", Behaviour::default())
+        .await
+        .unwrap();
+    let mesh = Mesh::start("services: []\n").await;
+    let mut opts = mesh.proxy_options("client", "demo", "client-token", Duration::from_secs(3600));
+    let probe = |host: &str| plexus_proxy::admin::AppProbe {
+        port: app.addr.port(),
+        path: Some("/healthz".into()),
+        tcp: false,
+        host: Some(host.into()),
+        headers: vec![plexus_proxy::admin::ProbeHeader {
+            name: "x-echo-expect-host".into(),
+            value: "app.internal".into(),
+        }],
+    };
+    opts.app_probes
+        .insert("/app-health/app/readiness".into(), probe("app.internal"));
+    opts.app_probes
+        .insert("/app-health/app/liveness".into(), probe("wrong.internal"));
+    let proxy = Proxy::spawn(opts);
+    proxy.wait_ready().await;
+    let status = |path: &'static str| async move {
+        plexus_echo::get(proxy.health, "localhost", path, &[])
+            .await
+            .unwrap()
+            .status
+    };
+    // The app answers 400 unless both the header and the matching Host arrive.
+    assert_eq!(status("/app-health/app/readiness").await, 200);
+    assert_eq!(status("/app-health/app/liveness").await, 400);
 }

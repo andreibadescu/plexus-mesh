@@ -22,10 +22,12 @@ Label a namespace and its pods get a sidecar that gives them:
 - **Resilience**: retries, per-try and route timeouts, circuit breaking
   (`maxRequests`, `maxConnections`, `maxPendingRequests`) and outlier ejection.
 - **Load balancing**: round robin, least request (power of two choices) or random.
-- **TCP proxying** and transparent capture with iptables. Unknown destinations
-  pass through unchanged.
+- **TCP proxying** and transparent capture with iptables. Calls to a meshed pod's
+  IP address, as headless Services and StatefulSets make, use mTLS at L4 to that
+  pod. Unknown destinations pass through unchanged.
 - **Observability**: Prometheus metrics, config dump, certificate info and
-  control plane views of connected proxies and NACKs.
+  control plane views of connected proxies and NACKs. A rejected config version is
+  retried every 5 seconds until it applies.
 
 ```text
  plexus-control ── PXDS (gRPC, TLS) ──► plexus-proxy sidecars ◄── mTLS ──► sidecars
@@ -117,7 +119,8 @@ spec:
 | 15000 | sidecar, localhost | Admin: `/ready`, `/config_dump`, `/certs`, `/stats/prometheus` |
 | 15021 | sidecar | `/healthz/ready` and rewritten kubelet probes (`/app-health/...`) |
 | 15010 | control plane | PXDS and CA (gRPC over TLS) |
-| 15014 | control plane | `/ready`, `/debug/proxies`, `/metrics` |
+| 15014 | control plane | `/ready`, `/metrics` |
+| 15015 | control plane, localhost | `/debug/proxies` (use `kubectl port-forward`) |
 | 15017 | control plane | Injection webhook (Service port 443) |
 
 ### CA backup and recovery

@@ -2,7 +2,8 @@
 //!
 //! The server answers with its name. Request headers change its behaviour:
 //! `x-echo-delay-ms`, `x-echo-status` and `x-echo-fail-first: <key>` (503 on
-//! the first request carrying that key, then 200).
+//! the first request carrying that key, then 200) and `x-echo-expect-host: <host>`
+//! (400 unless the Host header is exactly that).
 
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
@@ -75,6 +76,11 @@ async fn respond(
         if first {
             status = 503;
         }
+    }
+    if let Some(want) = req.headers().get("x-echo-expect-host")
+        && req.headers().get(http::header::HOST) != Some(want)
+    {
+        status = 400;
     }
     let version = format!("{:?}", req.version());
     let _ = req.into_body().collect().await;

@@ -30,13 +30,25 @@ use crate::server::{CertificateService, ControlState, DiscoveryService};
 /// Lifetime of the control plane's own serving certificates.
 const SERVING_CERT_TTL: Duration = Duration::from_secs(365 * 24 * 3600);
 
-/// Serve PXDS and the CA over TLS on `grpc`, and debug endpoints on `debug`.
+/// The control plane's listening sockets.
+#[derive(Debug)]
+pub struct Listeners {
+    /// PXDS and CA (gRPC over TLS).
+    pub grpc: TcpListener,
+    /// `/ready` and `/metrics`, reachable by probes and scrapers.
+    pub debug: TcpListener,
+    /// Also `/debug/proxies`; bind it to localhost.
+    pub admin: TcpListener,
+}
+
+/// Serve PXDS and the CA over TLS, readiness and metrics on the debug port and
+/// the proxy list on the admin port.
 pub async fn run_servers(
     state: Arc<ControlState>,
     server_names: &[String],
-    grpc: TcpListener,
-    debug: TcpListener,
+    l: Listeners,
 ) -> Result<()> {
+    let Listeners { grpc, debug, admin } = l;
     let serving = state.ca.issue_server(server_names, SERVING_CERT_TTL)?;
     let tls =
         ServerTlsConfig::new().identity(Identity::from_pem(&serving.cert_pem, &serving.key_pem));
@@ -47,7 +59,8 @@ pub async fn run_servers(
         .serve_with_incoming(TcpListenerStream::new(grpc));
     tokio::select! {
         r = grpc_server => r.context("gRPC server")?,
-        () = server::serve_debug(state, debug) => {}
+        () = server::serve_debug(state.clone(), debug, false) => {}
+        () = server::serve_debug(state, admin, true) => {}
     }
     Ok(())
 }
@@ -64,7 +77,7 @@ pub struct LocalOptions {
 
 /// Local mode: mesh from a YAML file, static tokens, CA in a directory.
 /// Dropping the future stops every server it started.
-pub async fn run_local(opts: LocalOptions, grpc: TcpListener, debug: TcpListener) -> Result<()> {
+pub async fn run_local(opts: LocalOptions, listeners: Listeners) -> Result<()> {
     let mesh = file_source::load(&opts.mesh_file)?;
     let trust_domain = mesh.settings.trust_domain.clone();
     let ca = Arc::new(Ca::load_or_create_dir(&opts.ca_dir, &trust_domain)?);
@@ -72,7 +85,7 @@ pub async fn run_local(opts: LocalOptions, grpc: TcpListener, debug: TcpListener
     let (tx, rx) = watch::channel(Arc::new(mesh));
     let state = ControlState::new(rx, auth, ca, trust_domain, opts.max_cert_ttl);
     tokio::select! {
-        r = run_servers(state, &opts.server_names, grpc, debug) => r,
+        r = run_servers(state, &opts.server_names, listeners) => r,
         () = file_source::watch_file(opts.mesh_file.clone(), tx, opts.poll) => Ok(()),
     }
 }
@@ -119,8 +132,7 @@ async fn patch_ca_bundle(client: kube::Client, name: &str, root_pem: &str) -> Re
 /// Secret and the injection webhook.
 pub async fn run_kubernetes(
     opts: KubeOptions,
-    grpc: TcpListener,
-    debug: TcpListener,
+    listeners: Listeners,
     webhook: TcpListener,
 ) -> Result<()> {
     let client = kube::Client::try_default()
@@ -180,7 +192,7 @@ pub async fn run_kubernetes(
     });
 
     tokio::select! {
-        r = run_servers(state, &server_names, grpc, debug) => r,
+        r = run_servers(state, &server_names, listeners) => r,
         r = kube_source::run(client, settings, tx) => r,
         () = inject::serve(webhook, webhook_tls, inject_cfg) => Ok(()),
     }

@@ -71,6 +71,15 @@ spec:
   selector: { app: echo }
   ports: [{ name: http, port: 8080, targetPort: 8080 }]
 ---
+# Headless: DNS returns pod IPs, so clients dial pods directly.
+apiVersion: v1
+kind: Service
+metadata: { name: echo-headless, namespace: demo }
+spec:
+  clusterIP: None
+  selector: { app: echo, version: v1 }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]
+---
 apiVersion: mesh.plexus.dev/v1alpha1
 kind: DestinationPolicy
 metadata: { name: echo, namespace: demo }

@@ -8,7 +8,7 @@ use arc_swap::ArcSwap;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::config::{ListenerCfg, ListenerKind, OutboundTarget};
+use crate::config::{Config, ListenerCfg, ListenerKind, OutboundTarget};
 use crate::http::{self, HttpCtx};
 use crate::metrics::TcpLabels;
 use crate::{ProxyState, inbound};
@@ -72,6 +72,25 @@ pub fn original_dst(stream: &TcpStream) -> Option<SocketAddr> {
     }
 }
 
+/// Where a captured connection goes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaptureRoute {
+    Service(OutboundTarget),
+    MeshEndpoint(Vec<String>),
+    Passthrough,
+}
+
+/// Service VIPs first, then meshed pod addresses, then plain passthrough.
+pub fn capture_route(cfg: &Config, dst: SocketAddr) -> CaptureRoute {
+    if let Some(t) = cfg.outbound.get(&dst) {
+        CaptureRoute::Service(t.clone())
+    } else if let Some(ids) = cfg.mesh_endpoints.get(&dst) {
+        CaptureRoute::MeshEndpoint(ids.clone())
+    } else {
+        CaptureRoute::Passthrough
+    }
+}
+
 async fn outbound(state: Arc<ProxyState>, cfg: &ListenerCfg, stream: TcpStream) {
     let Some(dst) = original_dst(&stream) else {
         tracing::debug!(listener = %cfg.name, "no original destination; closing");
@@ -81,19 +100,22 @@ async fn outbound(state: Arc<ProxyState>, cfg: &ListenerCfg, stream: TcpStream) 
         // Connected straight to the capture port: forwarding would loop.
         return;
     }
-    let target = state.config.load().outbound.get(&dst).cloned();
-    match target {
-        Some(OutboundTarget::Http { route_table }) => {
+    let route = capture_route(&state.config.load(), dst);
+    match route {
+        CaptureRoute::Service(OutboundTarget::Http { route_table }) => {
             let ctx = Arc::new(HttpCtx {
                 listener: cfg.name.clone(),
                 route_table,
             });
             http::serve(state, ctx, stream).await;
         }
-        Some(OutboundTarget::Tcp { cluster }) => {
+        CaptureRoute::Service(OutboundTarget::Tcp { cluster }) => {
             tcp_to_cluster(&state, &cfg.name, &cluster, stream).await
         }
-        None => passthrough(&state, &cfg.name, dst, stream).await,
+        CaptureRoute::MeshEndpoint(ids) => {
+            mesh_endpoint(&state, &cfg.name, dst, &ids, stream).await
+        }
+        CaptureRoute::Passthrough => passthrough(&state, &cfg.name, dst, stream).await,
     }
 }
 
@@ -137,5 +159,70 @@ async fn passthrough(state: &ProxyState, listener: &str, dst: SocketAddr, mut st
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
         }
         _ => tracing::debug!(%dst, "passthrough connect failed"),
+    }
+}
+
+/// L4 mesh mTLS to a meshed pod the client dialled directly.
+async fn mesh_endpoint(
+    state: &ProxyState,
+    listener: &str,
+    dst: SocketAddr,
+    ids: &[String],
+    mut stream: TcpStream,
+) {
+    let tls = match state.client_tls(ids) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "no client TLS config");
+            return;
+        }
+    };
+    let connect = async {
+        let tcp = TcpStream::connect(dst).await?;
+        let _ = tcp.set_nodelay(true);
+        tokio_rustls::TlsConnector::from(tls)
+            .connect(
+                rustls::pki_types::ServerName::IpAddress(dst.ip().into()),
+                tcp,
+            )
+            .await
+    };
+    match tokio::time::timeout(Duration::from_secs(10), connect).await {
+        Ok(Ok(mut upstream)) => {
+            count(state, listener, true, "");
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        }
+        Ok(Err(e)) => tracing::debug!(%dst, error = %e, "mesh endpoint connect failed"),
+        Err(_) => tracing::debug!(%dst, "mesh endpoint connect timed out"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_order_service_then_mesh_endpoint_then_passthrough() {
+        let vip: SocketAddr = "10.96.0.10:8080".parse().unwrap();
+        let pod: SocketAddr = "10.244.0.8:8080".parse().unwrap();
+        let mut cfg = Config::default();
+        let svc = OutboundTarget::Http {
+            route_table: "outbound|8080".into(),
+        };
+        cfg.outbound.insert(vip, svc.clone());
+        let ids = vec!["spiffe://cluster.local/ns/demo/sa/echo".to_string()];
+        cfg.mesh_endpoints.insert(pod, ids.clone());
+        assert_eq!(capture_route(&cfg, vip), CaptureRoute::Service(svc));
+        assert_eq!(
+            capture_route(&cfg, pod),
+            CaptureRoute::MeshEndpoint(ids.clone())
+        );
+        assert_eq!(
+            capture_route(&cfg, "1.1.1.1:443".parse().unwrap()),
+            CaptureRoute::Passthrough
+        );
+        // A VIP wins even if the same address were also listed as an endpoint.
+        cfg.mesh_endpoints.insert(vip, ids);
+        assert!(matches!(capture_route(&cfg, vip), CaptureRoute::Service(_)));
     }
 }

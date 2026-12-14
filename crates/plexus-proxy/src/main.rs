@@ -157,7 +157,10 @@ fn main() -> Result<()> {
                 exclude_inbound: a.exclude_inbound_ports,
             };
             if a.dry_run {
-                print!("{}", iptables::rules(&opts));
+                print!(
+                    "{}",
+                    iptables::rules(&opts, iptables::ExistingJumps::default())
+                );
                 Ok(())
             } else {
                 iptables::apply(&opts)

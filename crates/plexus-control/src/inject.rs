@@ -114,9 +114,23 @@ fn rewrite_probes(pod: &mut Pod) -> (serde_json::Map<String, serde_json::Value>,
                         excluded.insert(port);
                         None
                     }
-                    Some(port) => Some(
-                        serde_json::json!({ "port": port, "path": h.path.clone().unwrap_or_else(|| "/".into()) }),
-                    ),
+                    Some(port) => {
+                        let path = h.path.clone().unwrap_or_else(|| "/".into());
+                        let mut target = serde_json::json!({ "port": port, "path": path });
+                        if let Some(host) = &h.host {
+                            target["host"] = host.clone().into();
+                        }
+                        let headers: Vec<serde_json::Value> = h
+                            .http_headers
+                            .iter()
+                            .flatten()
+                            .map(|hh| serde_json::json!({ "name": hh.name, "value": hh.value }))
+                            .collect();
+                        if !headers.is_empty() {
+                            target["headers"] = headers.into();
+                        }
+                        Some(target)
+                    }
                     None => None,
                 }
             } else if let Some(t) = &probe.tcp_socket {
@@ -452,6 +466,38 @@ mod tests {
         assert_eq!(
             out.metadata.annotations.unwrap()[STATUS_ANNOTATION],
             "injected"
+        );
+    }
+
+    #[test]
+    fn probe_host_and_headers_are_kept() {
+        let mut p = pod(&[]);
+        let probe = p.spec.as_mut().unwrap().containers[0]
+            .readiness_probe
+            .as_mut()
+            .unwrap();
+        let get = probe.http_get.as_mut().unwrap();
+        get.host = Some("app.internal".into());
+        get.http_headers = Some(vec![k8s_openapi::api::core::v1::HTTPHeader {
+            name: "x-probe".into(),
+            value: "1".into(),
+        }]);
+        let out = inject(&p, &cfg()).unwrap();
+        let spec = out.spec.unwrap();
+        let env = spec.init_containers.unwrap()[1].env.clone().unwrap();
+        let probes = env.iter().find(|e| e.name == "PLEXUS_APP_PROBES").unwrap();
+        let probes: serde_json::Value =
+            serde_json::from_str(probes.value.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            probes["/app-health/app/readiness"],
+            serde_json::json!({"port": 8081, "path": "/ready", "host": "app.internal", "headers": [{"name": "x-probe", "value": "1"}]})
+        );
+        // The proxy must be able to read what the injector writes.
+        let parsed: std::collections::HashMap<String, plexus_proxy::admin::AppProbe> =
+            serde_json::from_value(probes).unwrap();
+        assert_eq!(
+            parsed["/app-health/app/readiness"].host.as_deref(),
+            Some("app.internal")
         );
     }
 

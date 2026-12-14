@@ -29,6 +29,8 @@ use crate::model::Mesh;
 use crate::translate;
 
 const MAX_PENDING_NONCES: usize = 16;
+/// How long a rejected version waits before it is sent again.
+pub const NACK_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProxyStatus {
@@ -240,6 +242,7 @@ async fn serve_stream(
     // The version the proxy runs or was last sent, and one it rejected.
     let mut current = proxy_version;
     let mut rejected = String::new();
+    let mut rejected_at: Option<tokio::time::Instant> = None;
     // Nonce -> version sent; bounded in case a proxy stops answering.
     let mut pending: BTreeMap<u64, String> = BTreeMap::new();
     let mut nonce = 0u64;
@@ -269,7 +272,14 @@ async fn serve_stream(
                 current = version;
             }
         }
+        let retry_at = rejected_at.map(|t| t + NACK_RETRY);
         tokio::select! {
+            () = async { tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)).await }, if retry_at.is_some() => {
+                // The cause of a rejection (a busy port, say) may have cleared: try again.
+                rejected.clear();
+                rejected_at = None;
+                dirty = true;
+            }
             changed = mesh.changed() => {
                 if changed.is_err() {
                     return;
@@ -290,6 +300,7 @@ async fn serve_stream(
                     state.metrics.nacks.inc();
                     tracing::warn!(proxy = %node.id, %version, error = %req.error_detail, "config rejected by proxy");
                     rejected = version.clone();
+                    rejected_at = Some(tokio::time::Instant::now());
                     current = req.version_info.clone();
                     state.update(stream_id, |p| {
                         p.acked_version = req.version_info.clone();
@@ -343,8 +354,8 @@ fn reply(status: u16, content_type: &str, body: String) -> hyper::Response<Full<
     r
 }
 
-/// `/ready`, `/debug/proxies` and `/metrics`.
-pub async fn serve_debug(state: Arc<ControlState>, listener: TcpListener) {
+/// `/ready` and `/metrics`; with `full`, also `/debug/proxies` (bind that to localhost).
+pub async fn serve_debug(state: Arc<ControlState>, listener: TcpListener, full: bool) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
@@ -356,7 +367,7 @@ pub async fn serve_debug(state: Arc<ControlState>, listener: TcpListener) {
                 async move {
                     let resp = match req.uri().path() {
                         "/ready" => reply(200, "text/plain", "ready\n".into()),
-                        "/debug/proxies" => reply(
+                        "/debug/proxies" if full => reply(
                             200,
                             "application/json",
                             serde_json::to_string(&state.proxy_statuses()).unwrap_or_default(),

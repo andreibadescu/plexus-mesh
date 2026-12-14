@@ -199,3 +199,67 @@ async fn unauthenticated_proxy_is_refused() {
     assert_eq!(wrong_ns.code(), tonic::Code::PermissionDenied);
     assert!(mesh.proxies().await.as_array().unwrap().is_empty());
 }
+
+/// Scenario: Proxy list is served only on the admin port
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_list_is_served_only_on_admin_port() {
+    let mesh = Mesh::start("services: []\n").await;
+    let _client = mesh.proxy("client", "client-token").await;
+    let debug = |path: &'static str| async move {
+        plexus_echo::get(mesh.debug, "localhost", path, &[])
+            .await
+            .unwrap()
+    };
+    assert_eq!(debug("/debug/proxies").await.status, 404);
+    assert_eq!(debug("/ready").await.status, 200);
+    let metrics = debug("/metrics").await;
+    assert!(
+        metrics.body.contains("plexus_control_connected_proxies"),
+        "{}",
+        metrics.body
+    );
+    let list = mesh.proxies().await;
+    assert_eq!(
+        list[0]["identity"],
+        "spiffe://cluster.local/ns/demo/sa/client"
+    );
+}
+
+/// Scenario: NACKed config is applied after its cause clears
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nacked_config_is_applied_after_cause_clears() {
+    let (v1, v2) = two_versions().await;
+    let listen = free_port();
+    let mesh = Mesh::start(&mesh_yaml(&v1, &v2, "v1", listen, None)).await;
+    let client = mesh.proxy("client", "client-token").await;
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = busy.local_addr().unwrap().port();
+    mesh.write_mesh(&mesh_yaml(&v1, &v2, "v2", listen, Some(busy_port)));
+    let nacked = eventually(Duration::from_secs(5), || async {
+        !mesh.proxies().await[0]["last_nack"].is_null()
+    })
+    .await;
+    assert!(nacked, "{}", mesh.proxies().await);
+    let rejected = mesh.proxies().await[0]["last_nack"]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(busy);
+    let applied = eventually(Duration::from_secs(15), || async {
+        client.version().await == rejected
+    })
+    .await;
+    assert!(
+        applied,
+        "rejected version was not retried: {}",
+        mesh.proxies().await
+    );
+    let extra = plexus_echo::get(local(busy_port), "echo.demo:8080", "/", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (extra.status, extra.body.as_str()),
+        (200, "v2"),
+        "the new listener serves"
+    );
+}
