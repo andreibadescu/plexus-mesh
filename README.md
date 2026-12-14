@@ -47,9 +47,9 @@ Label a namespace and its pods get a sidecar that gives them:
 | [`plexus-identity`](crates/plexus-identity) | SPIFFE IDs, CA, rustls verifiers |
 | [`plexus-echo`](crates/plexus-echo) | Test-only echo server and client |
 
-Out of scope for the MVP: Envoy xDS compatibility, gateways, multi-cluster,
-authorization policies, WebSockets and tracing exporters. The
-[proposal](openspec/changes/archive/2026-12-14-mesh-mvp/proposal.md) has the full list.
+Not yet supported: Envoy xDS compatibility, gateways, multi-cluster, L7
+authorization (paths, methods, JWT), WebSockets and tracing exporters. Each change
+under [`openspec/changes/archive`](openspec/changes/archive) lists what it left out.
 
 ## Try it locally
 
