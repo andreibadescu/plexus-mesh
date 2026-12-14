@@ -55,8 +55,9 @@
 - [x] 5.5 README with goal, architecture, local demo, kind test, CA backup and recovery, and
   verification commands
 - [x] 5.6 Record evidence for every scenario below
-- [x] 5.7 Pass the Trivy misconfiguration gate: non-root, read-only demo workloads and the
-  accepted, expiring KSV-0114 entry for the scoped webhook permission
+- [x] 5.7 Pass the Trivy gates: non-root, read-only demo workloads, the accepted, expiring
+  KSV-0114 entry for the scoped webhook permission, and an npm override that moves the dev
+  tools' transitive `tar` from 7.5.24 to 8.1.4 (CVE-2026-140118 and related)
 
 ## Verification runs
 
