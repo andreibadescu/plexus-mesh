@@ -6,8 +6,9 @@ its own config protocol (PXDS), a certificate authority and sidecar injection. I
 is the L4/L7 companion to the [plexus](https://github.com/andreibadescu/plexus) CNI.
 
 > **Status:** MVP. The proxy, control plane, CA and injector work locally and on
-> kind. The plan and the evidence for each scenario are in
-> [`openspec/changes/mesh-mvp`](openspec/changes/mesh-mvp/proposal.md).
+> kind. The current specs are in [`openspec/specs`](openspec/specs). The MVP
+> plan and the evidence for each scenario are in
+> [`openspec/changes/archive/2026-12-14-mesh-mvp`](openspec/changes/archive/2026-12-14-mesh-mvp/tasks.md).
 
 ## What it does
 
@@ -43,7 +44,7 @@ Label a namespace and its pods get a sidecar that gives them:
 
 Out of scope for the MVP: Envoy xDS compatibility, gateways, multi-cluster,
 authorization policies, WebSockets and tracing exporters. The
-[proposal](openspec/changes/mesh-mvp/proposal.md) has the full list.
+[proposal](openspec/changes/archive/2026-12-14-mesh-mvp/proposal.md) has the full list.
 
 ## Try it locally
 
