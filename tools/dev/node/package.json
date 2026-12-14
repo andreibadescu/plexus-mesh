@@ -1,0 +1,9 @@
+{
+  "name": "plexus-mesh-dev-tools",
+  "private": true,
+  "description": "Node-based check tools for the plexus-mesh dev container.",
+  "dependencies": {
+    "@fission-ai/openspec": "2.3.0",
+    "markdownlint-cli2": "0.24.2"
+  }
+}

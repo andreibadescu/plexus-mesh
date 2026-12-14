@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run project commands directly in the configured environment.
+set -eu
+fail() { printf '%s\n' "$*" >&2; exit 2; }
+
+# Replace each body with a real, non-interactive command for this project.
+# Use native quiet flags. Keep test totals, skips, warnings and failure details.
+# Run tools directly. No output filters or pipelines that hide a failing exit.
+strict_build() {
+    fail 'Strict compile, type or schema checks are unconfigured. Edit strict_build in quality.'
+}
+strict_lint() {
+    fail 'Strict lint and formatting are unconfigured. Use check-only commands in strict_lint.'
+}
+project_tests() {
+    fail 'Tests are unconfigured. Edit project_tests in quality.'
+}
+
+(strict_lint)
+[ "$1" != style ] || exit 0
+(strict_build)
+(project_tests)

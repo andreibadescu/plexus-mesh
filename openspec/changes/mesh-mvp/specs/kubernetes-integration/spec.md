@@ -1,0 +1,61 @@
+# kubernetes-integration
+
+## ADDED Requirements
+
+### Requirement: Sidecar injection
+
+The control plane SHALL inject the iptables init container and the proxy sidecar
+into pods created in namespaces labelled `plexus-injection=enabled`, unless the
+pod opts out.
+
+#### Scenario: Pod in an enabled namespace is injected
+
+- **WHEN** a Deployment is created in a namespace labelled `plexus-injection=enabled`
+- **THEN** its pods run `plexus-init` and the `plexus-proxy` native sidecar and become Ready
+
+#### Scenario: Pod that opts out is not injected
+
+- **WHEN** a pod in an enabled namespace has annotation `plexus.dev/inject: "false"`
+- **THEN** it is created without the init container or sidecar
+
+#### Scenario: Probe ports bypass mTLS
+
+- **WHEN** an injected pod has an `httpGet` readiness probe and the mesh is in STRICT mode
+- **THEN** the pod becomes Ready because the probe port is excluded from inbound capture
+
+### Requirement: Kubernetes service discovery and traffic policy
+
+The control plane SHALL build the mesh from Services, EndpointSlices, Pods,
+`TrafficRoute` and `DestinationPolicy` resources and keep proxies up to date.
+
+#### Scenario: TrafficRoute splits traffic in kind
+
+- **WHEN** a `TrafficRoute` sends 80% of `echo` traffic to subset v1 and 20% to
+  v2 and a meshed client sends 200 requests to `http://echo:8080`
+- **THEN** v1 serves between 65% and 95% of them and v2 serves the rest
+
+#### Scenario: Mesh pod reaches mesh service over mTLS in kind
+
+- **WHEN** a meshed client calls a meshed service in STRICT mode
+- **THEN** the call succeeds and the server's proxy reports the client's SPIFFE ID
+
+#### Scenario: Non-mesh pod is rejected in STRICT mode
+
+- **WHEN** a pod without a sidecar calls a meshed service in STRICT mode
+- **THEN** the connection fails
+
+#### Scenario: Generated CRDs match committed manifests
+
+- **WHEN** `plexus-control crds` is run
+- **THEN** its output equals `deploy/crds.yaml`
+
+### Requirement: Transparent traffic capture
+
+The init container SHALL redirect a pod's inbound and outbound TCP traffic to the
+proxy, except traffic from the proxy itself, loopback and excluded ports.
+
+#### Scenario: iptables rules exclude the proxy and excluded ports
+
+- **WHEN** rules are generated with excluded inbound port 8081
+- **THEN** they redirect inbound TCP to 15006 except ports 8081 and 15000 to
+  15021, and redirect outbound TCP to 15001 except uid 1337 and 127.0.0.1
