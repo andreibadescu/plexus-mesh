@@ -1,0 +1,7 @@
+# Accepted findings. Each entry says why and expires, which forces a re-review.
+
+# KSV-0114: deploy/plexus-control.yaml lets plexus-control get and update the
+# MutatingWebhookConfiguration named plexus-sidecar-injector (resourceNames), to
+# set the mesh CA as its caBundle, as istiod does. Trivy ignores resourceNames.
+# No other manifest grants webhook access. Approved by the owner on 2026-12-14.
+KSV-0114 exp:2027-06-30

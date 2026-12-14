@@ -55,13 +55,15 @@
 - [x] 5.5 README with goal, architecture, local demo, kind test, CA backup and recovery, and
   verification commands
 - [x] 5.6 Record evidence for every scenario below
+- [x] 5.7 Pass the Trivy misconfiguration gate: non-root, read-only demo workloads and the
+  accepted, expiring KSV-0114 entry for the scoped webhook permission
 
 ## Verification runs
 
 Run on 2026-12-14. Integration tests: `scripts/dev ./check` (27 passed in
 `plexus-e2e`). Kubernetes checks: `test/kind/run.sh` on kind v0.33.0 with
 Kubernetes v1.36.4, image archive SHA-256
-`bce3fe34f5d854a7b416df0e457a09aa80617a8787d8b6c11db5d624a273f6d1`, 7 passed.
+`4322771a8371d7f8687abe87fedd06147aacb033d54c96d3255aaede8baa77a8`, 7 passed.
 Evidence rows stay on one line each so that `./flow` can parse them.
 
 <!-- markdownlint-disable MD013 -->
@@ -97,7 +99,7 @@ Evidence rows stay on one line each so that `./flow` can parse them.
 - PASS | Pod in an enabled namespace is injected | kind injected check | init containers plexus-init plexus-proxy, pods 2/2 Ready
 - PASS | Pod that opts out is not injected | kind opted_out check | optout pod has no init containers, 1/1 Ready
 - PASS | Kubelet probes work in STRICT mode | kind probes_work check and e2e app_probes_run_through_health_port | probes moved to port 15021, httpGet and tcpSocket pods Ready in STRICT
-- PASS | TrafficRoute splits traffic in kind | kind split check | 159 v1 and 41 v2 of 200
+- PASS | TrafficRoute splits traffic in kind | kind split check | 161 v1 and 39 v2 of 200
 - PASS | Mesh pod reaches mesh service over mTLS in kind | kind mesh_mtls check | 20 of 20 succeeded, echo proxy counted mtls true from spiffe://cluster.local/ns/demo/sa/client
 - PASS | Non-mesh pod is rejected in STRICT mode | kind outsider_rejected check | 5 of 5 failed
 - PASS | Generated CRDs match committed manifests | test crds generated_crds_match_committed_manifests | output equals deploy/crds.yaml

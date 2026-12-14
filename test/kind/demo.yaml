@@ -23,9 +23,18 @@ spec:
     metadata: { labels: { app: echo, version: v1 } }
     spec:
       serviceAccountName: echo
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: app
           image: plexus-echo:dev
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           args: [serve, --addr, "0.0.0.0:8080", --name, v1]
           ports: [{ name: http, containerPort: 8080 }]
           readinessProbe: { httpGet: { path: /, port: http }, periodSeconds: 2 }
@@ -39,9 +48,18 @@ spec:
     metadata: { labels: { app: echo, version: v2 } }
     spec:
       serviceAccountName: echo
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: app
           image: plexus-echo:dev
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           args: [serve, --addr, "0.0.0.0:8080", --name, v2]
           ports: [{ name: http, containerPort: 8080 }]
           readinessProbe: { httpGet: { path: /, port: http }, periodSeconds: 2 }
@@ -81,9 +99,18 @@ spec:
     metadata: { labels: { app: client } }
     spec:
       serviceAccountName: client
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: app
           image: plexus-echo:dev
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           args: [serve, --addr, "0.0.0.0:8080", --name, client]
           readinessProbe: { tcpSocket: { port: 8080 }, periodSeconds: 2 }
 ---
@@ -94,10 +121,19 @@ metadata:
   namespace: demo
   annotations: { plexus.dev/inject: "false" }
 spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
   containers:
     - name: app
       image: plexus-echo:dev
       args: [serve, --name, optout]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
 ---
 apiVersion: v1
 kind: Namespace
@@ -111,7 +147,16 @@ spec:
   template:
     metadata: { labels: { app: outsider } }
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: app
           image: plexus-echo:dev
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           args: [serve, --addr, "0.0.0.0:8080", --name, outside]

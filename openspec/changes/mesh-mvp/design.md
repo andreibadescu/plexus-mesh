@@ -188,7 +188,11 @@ PERMISSIVE, and the connection is closed when it is STRICT.
   HTTPS probes cannot be rewritten, so their ports are excluded. Users can exclude
   more ports with the `plexus.dev/exclude-inbound-ports` annotation.
 - The webhook serving certificate is issued by the mesh CA. On start the control
-  plane patches the webhook configuration's `caBundle`.
+  plane patches the webhook configuration's `caBundle`. RBAC limits this to `get`
+  and `update` on the `plexus-sidecar-injector` configuration. Trivy's KSV-0114
+  ignores `resourceNames`, so the owner accepted the finding in `.trivyignore`,
+  with an expiry. Installing the CA at install time instead was rejected, because
+  the CA key would then pass through the operator's machine.
 
 ### iptables rules (pod network namespace, nat table)
 

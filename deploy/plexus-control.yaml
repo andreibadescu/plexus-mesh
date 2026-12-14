@@ -10,6 +10,10 @@ metadata:
   name: plexus-control
   namespace: plexus-system
 ---
+# KSV-0114 flags any write access to webhook configurations. This role can only
+# get and update the plexus-sidecar-injector configuration (resourceNames below),
+# to install the mesh CA as its caBundle at startup, as istiod does. The finding
+# is accepted in .trivyignore.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

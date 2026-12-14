@@ -142,6 +142,9 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
 - In PERMISSIVE mode, server-first protocols wait 5 seconds for the protocol
   sniffer before being treated as plaintext.
 - Capture is IPv4 only.
+- The control plane may update only the `plexus-sidecar-injector` webhook
+  configuration, to set its caBundle. Trivy's KSV-0114 ignores `resourceNames`, so
+  the finding is accepted in [.trivyignore](.trivyignore) with an expiry date.
 
 ## Develop
 
