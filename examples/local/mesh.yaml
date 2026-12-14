@@ -1,0 +1,42 @@
+# Local demo mesh: two versions of an echo app, each behind its own proxy,
+# called through a client proxy. STRICT mTLS, 80/20 split, retries on 5xx.
+settings: { mtlsMode: STRICT }
+services:
+  - name: echo
+    namespace: demo
+    ports: [{ name: http, port: 8080, protocol: http }]
+    endpoints:
+      # The server proxies' inbound listeners, which forward to the apps.
+      - { address: 127.0.0.1, port: 15201, labels: { version: v1 }, serviceAccount: echo, mesh: true }
+      - { address: 127.0.0.1, port: 15202, labels: { version: v2 }, serviceAccount: echo, mesh: true }
+routes:
+  - name: echo
+    namespace: demo
+    spec:
+      hosts: [echo]
+      http:
+        - route:
+            - { host: echo, subset: v1, weight: 80 }
+            - { host: echo, subset: v2, weight: 20 }
+          timeout: 2s
+          retries: { attempts: 2, retryOn: "5xx,connect-failure" }
+policies:
+  - name: echo
+    namespace: demo
+    spec:
+      host: echo
+      loadBalancer: LEAST_REQUEST
+      connectionPool: { maxRequests: 100 }
+      subsets:
+        - { name: v1, labels: { version: v1 } }
+        - { name: v2, labels: { version: v2 } }
+proxies:
+  - id: client
+    namespace: demo
+    listeners: [{ name: echo, port: 15101, protocol: http, servicePort: 8080 }]
+  - id: echo-v1
+    namespace: demo
+    inbound: [{ name: inbound, port: 15201, targetPort: 19081 }]
+  - id: echo-v2
+    namespace: demo
+    inbound: [{ name: inbound, port: 15202, targetPort: 19082 }]

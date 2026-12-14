@@ -1,0 +1,142 @@
+#!/bin/sh
+# Runs inside the disposable VM: kind cluster, plexus-mesh, demo workloads, checks.
+# Expects images.tar, crds.yaml, plexus-control.yaml and demo.yaml next to it.
+set -eu
+cd "$(dirname "$0")"
+
+case $(dpkg --print-architecture) in
+    arm64)
+        kind_sum=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+        kubectl_sum=0ecf44450ee6063bf19dd166a103ee6df4a9034455c2abce626e6eea657d73fb
+        arch=arm64 ;;
+    amd64)
+        kind_sum=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+        kubectl_sum=8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a
+        arch=amd64 ;;
+    *) echo 'Unsupported architecture' >&2; exit 1 ;;
+esac
+node_image=kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+
+curl -fsSL --proto '=https' -o kind "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-${arch}"
+printf '%s  kind\n' "${kind_sum}" | sha256sum -c --quiet -
+curl -fsSL --proto '=https' -o kubectl "https://dl.k8s.io/release/v1.36.4/bin/linux/${arch}/kubectl"
+printf '%s  kubectl\n' "${kubectl_sum}" | sha256sum -c --quiet -
+chmod +x kind kubectl
+PATH=$PWD:$PATH
+export PATH
+
+kind create cluster --name plexus --image "${node_image}" --wait 180s
+kind load image-archive images.tar --name plexus
+
+kubectl apply -f crds.yaml
+kubectl wait --for condition=established --timeout=60s \
+    crd/trafficroutes.mesh.plexus.dev crd/destinationpolicies.mesh.plexus.dev
+kubectl apply -f plexus-control.yaml
+kubectl -n plexus-system set env deploy/plexus-control PLEXUS_MTLS_MODE=strict
+kubectl -n plexus-system rollout status deploy/plexus-control --timeout=180s
+i=0
+while :; do
+    bundle=$(kubectl get mutatingwebhookconfiguration plexus-sidecar-injector \
+        -o jsonpath='{.webhooks[0].clientConfig.caBundle}')
+    [ -z "${bundle}" ] || break
+    i=$((i + 1)); [ "${i}" -lt 60 ] || { echo 'caBundle never set' >&2; exit 1; }
+    sleep 1
+done
+
+kubectl apply -f demo.yaml
+kubectl -n demo rollout status deploy/echo-v1 deploy/echo-v2 deploy/client --timeout=240s
+kubectl -n outside rollout status deploy/outsider --timeout=120s
+kubectl -n demo wait --for=condition=Ready pod/optout --timeout=120s
+kubectl get pods -A -o wide
+
+passed=0
+failed=0
+check() {
+    name=$1
+    shift
+    if "$@"; then
+        echo "PASS | ${name}"
+        passed=$((passed + 1))
+    else
+        echo "FAIL | ${name}"
+        failed=$((failed + 1))
+    fi
+}
+
+tally() {
+    ns=$1
+    deploy=$2
+    shift 2
+    kubectl -n "${ns}" exec "deploy/${deploy}" -c app -- /plexus-echo tally "$@"
+}
+
+injected() {
+    names=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].spec.initContainers[*].name}')
+    echo "  init containers: ${names}"
+    [ "${names}" = "plexus-init plexus-proxy" ]
+}
+
+opted_out() {
+    names=$(kubectl -n demo get pod optout -o jsonpath='{.spec.initContainers[*].name}')
+    [ -z "${names}" ]
+}
+
+probes_work() {
+    port=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].spec.containers[0].readinessProbe.httpGet.port}')
+    echo "  rewritten readiness probe port: ${port}"
+    [ "${port}" = 15021 ] &&
+        kubectl -n demo wait --for=condition=Ready pod -l app=echo --timeout=30s >/dev/null &&
+        kubectl -n demo wait --for=condition=Ready pod -l app=client --timeout=30s >/dev/null
+}
+
+split() {
+    out=$(tally demo client http://echo.demo:8080/ --count 200)
+    echo "${out}" | sed 's/^/  /'
+    v1=$(echo "${out}" | awk '$2 == 200 && $3 == "v1" { print $1 }')
+    v2=$(echo "${out}" | awk '$2 == 200 && $3 == "v2" { print $1 }')
+    [ "$((${v1:-0} + ${v2:-0}))" -eq 200 ] && [ "${v1:-0}" -ge 130 ] && [ "${v1:-0}" -le 190 ]
+}
+
+mesh_mtls() {
+    out=$(tally demo client http://echo.demo:8080/ --count 20)
+    ok=$(echo "${out}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
+    [ "${ok}" -eq 20 ] || return 1
+    pod=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].metadata.name}')
+    kubectl -n demo port-forward "pod/${pod}" 25000:15000 >/dev/null 2>&1 &
+    pf=$!
+    sleep 2
+    stats=$(curl -fsS http://127.0.0.1:25000/stats/prometheus || true)
+    kill "${pf}" 2>/dev/null || true
+    line=$(echo "${stats}" | grep 'plexus_tcp_connections_total' | grep 'mtls="true"' |
+        grep 'peer_identity="spiffe://cluster.local/ns/demo/sa/client"' || true)
+    echo "  ${line}"
+    [ -n "${line}" ]
+}
+
+outsider_rejected() {
+    out=$(tally outside outsider http://echo.demo:8080/ --count 5)
+    echo "${out}" | sed 's/^/  /'
+    [ "${out}" = "5 error" ]
+}
+
+passthrough() {
+    ip=$(kubectl -n outside get pod -l app=outsider -o jsonpath='{.items[0].status.podIP}')
+    out=$(tally demo client "http://${ip}:8080/" --count 3)
+    echo "${out}" | sed 's/^/  /'
+    [ "${out}" = "3 200 outside" ]
+}
+
+check 'Pod in an enabled namespace is injected' injected
+check 'Pod that opts out is not injected' opted_out
+check 'Kubelet probes work in STRICT mode' probes_work
+check 'TrafficRoute splits traffic in kind' split
+check 'Mesh pod reaches mesh service over mTLS in kind' mesh_mtls
+check 'Non-mesh pod is rejected in STRICT mode' outsider_rejected
+check 'Unknown captured destination passes through' passthrough
+
+echo "passed=${passed} failed=${failed}"
+if [ "${failed}" -ne 0 ]; then
+    kubectl -n plexus-system logs deploy/plexus-control --tail=50 || true
+    kubectl -n demo logs deploy/client -c plexus-proxy --tail=50 || true
+    exit 1
+fi

@@ -1,0 +1,6 @@
+# Only the Rust workspace goes into image builds.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/**/target

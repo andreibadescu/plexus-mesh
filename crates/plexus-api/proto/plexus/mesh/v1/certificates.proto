@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package plexus.mesh.v1;
+
+// The caller authenticates with "authorization: Bearer <token>" metadata.
+// The issued identity comes from the token, never from the CSR.
+service Certificates {
+  rpc Sign(SignRequest) returns (SignResponse);
+}
+
+message SignRequest {
+  string csr_pem = 1;
+  // Requested lifetime; the CA may shorten it. 0 means the CA default.
+  uint32 ttl_seconds = 2;
+}
+
+message SignResponse {
+  // Leaf certificate first.
+  string cert_chain_pem = 1;
+  // Roots the caller should trust for peers.
+  string trust_bundle_pem = 2;
+}

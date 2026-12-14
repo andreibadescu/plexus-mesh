@@ -1,0 +1,175 @@
+# plexus-mesh control plane. Apply deploy/crds.yaml first.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: plexus-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: plexus-control
+  namespace: plexus-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: plexus-control
+rules:
+  - apiGroups: [""]
+    resources: [services, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [mesh.plexus.dev]
+    resources: [trafficroutes, destinationpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations]
+    resourceNames: [plexus-sidecar-injector]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: plexus-control
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: plexus-control
+subjects:
+  - kind: ServiceAccount
+    name: plexus-control
+    namespace: plexus-system
+---
+# The CA root lives in the plexus-ca Secret. Back it up; see README.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: plexus-control
+  namespace: plexus-system
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [plexus-ca]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: plexus-control
+  namespace: plexus-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: plexus-control
+subjects:
+  - kind: ServiceAccount
+    name: plexus-control
+    namespace: plexus-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: plexus-control
+  namespace: plexus-system
+spec:
+  selector:
+    app: plexus-control
+  ports:
+    - name: grpc-pxds
+      port: 15010
+      targetPort: 15010
+    - name: https-webhook
+      port: 443
+      targetPort: 15017
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plexus-control
+  namespace: plexus-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: plexus-control
+  template:
+    metadata:
+      labels:
+        app: plexus-control
+    spec:
+      serviceAccountName: plexus-control
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: control
+          image: plexus-control:dev
+          imagePullPolicy: IfNotPresent
+          args: [kubernetes]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PLEXUS_PROXY_IMAGE
+              value: plexus-proxy:dev
+            - name: PLEXUS_MTLS_MODE
+              value: permissive
+          ports:
+            - containerPort: 15010
+            - containerPort: 15014
+            - containerPort: 15017
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 15014
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: plexus-sidecar-injector
+webhooks:
+  - name: sidecar-injector.plexus.dev
+    # caBundle is filled in by plexus-control at startup.
+    clientConfig:
+      service:
+        name: plexus-control
+        namespace: plexus-system
+        path: /inject
+        port: 443
+    rules:
+      - operations: [CREATE]
+        apiGroups: [""]
+        apiVersions: [v1]
+        resources: [pods]
+    namespaceSelector:
+      matchLabels:
+        plexus-injection: enabled
+    failurePolicy: Fail
+    sideEffects: None
+    admissionReviewVersions: [v1]
+    reinvocationPolicy: Never
+    timeoutSeconds: 10

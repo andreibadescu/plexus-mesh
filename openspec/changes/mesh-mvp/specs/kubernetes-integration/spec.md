@@ -18,10 +18,12 @@ pod opts out.
 - **WHEN** a pod in an enabled namespace has annotation `plexus.dev/inject: "false"`
 - **THEN** it is created without the init container or sidecar
 
-#### Scenario: Probe ports bypass mTLS
+#### Scenario: Kubelet probes work in STRICT mode
 
-- **WHEN** an injected pod has an `httpGet` readiness probe and the mesh is in STRICT mode
-- **THEN** the pod becomes Ready because the probe port is excluded from inbound capture
+- **WHEN** an injected pod has `httpGet` or `tcpSocket` probes and the mesh is in STRICT mode
+- **THEN** the injector points the probes at the proxy health port, the proxy runs
+  them against the application on localhost, and the pod becomes Ready while the
+  application port still accepts only mesh mTLS
 
 ### Requirement: Kubernetes service discovery and traffic policy
 

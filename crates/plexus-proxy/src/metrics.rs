@@ -1,0 +1,148 @@
+//! Prometheus metrics exposed on the admin port.
+
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prometheus_client::registry::Registry;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct RequestLabels {
+    pub listener: String,
+    pub cluster: String,
+    pub code: u16,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ClusterLabels {
+    pub cluster: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct OverflowLabels {
+    pub cluster: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct TcpLabels {
+    pub listener: String,
+    pub mtls: String,
+    pub peer_identity: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct VersionLabels {
+    pub version: String,
+}
+
+type HistogramFamily = Family<ClusterLabels, Histogram, fn() -> Histogram>;
+
+#[derive(Debug)]
+pub struct Metrics {
+    registry: Registry,
+    pub requests: Family<RequestLabels, Counter>,
+    pub request_duration: HistogramFamily,
+    pub retries: Family<ClusterLabels, Counter>,
+    pub overflow: Family<OverflowLabels, Counter>,
+    pub ejections: Family<ClusterLabels, Counter>,
+    pub tcp_connections: Family<TcpLabels, Counter>,
+    pub config_version: Family<VersionLabels, Gauge>,
+    pub config_nacks: Counter,
+    pub cert_expiry: Gauge,
+}
+
+fn duration_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(0.0005, 2.0, 16))
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        let mut registry = Registry::default();
+        let requests = Family::<RequestLabels, Counter>::default();
+        let request_duration: HistogramFamily = Family::new_with_constructor(duration_histogram);
+        let retries = Family::<ClusterLabels, Counter>::default();
+        let overflow = Family::<OverflowLabels, Counter>::default();
+        let ejections = Family::<ClusterLabels, Counter>::default();
+        let tcp_connections = Family::<TcpLabels, Counter>::default();
+        let config_version = Family::<VersionLabels, Gauge>::default();
+        let config_nacks = Counter::default();
+        let cert_expiry = Gauge::default();
+        registry.register(
+            "plexus_requests",
+            "HTTP requests by listener, cluster and status",
+            requests.clone(),
+        );
+        registry.register(
+            "plexus_request_duration_seconds",
+            "Time to upstream response headers",
+            request_duration.clone(),
+        );
+        registry.register(
+            "plexus_upstream_retries",
+            "Retried upstream attempts",
+            retries.clone(),
+        );
+        registry.register(
+            "plexus_upstream_overflow",
+            "Requests rejected by circuit breakers",
+            overflow.clone(),
+        );
+        registry.register(
+            "plexus_outlier_ejections",
+            "Endpoints ejected by outlier detection",
+            ejections.clone(),
+        );
+        registry.register(
+            "plexus_tcp_connections",
+            "Accepted TCP connections by listener and peer identity",
+            tcp_connections.clone(),
+        );
+        registry.register(
+            "plexus_config_version_info",
+            "Applied config version",
+            config_version.clone(),
+        );
+        registry.register(
+            "plexus_config_nacks",
+            "Rejected config versions",
+            config_nacks.clone(),
+        );
+        registry.register(
+            "plexus_cert_expiry_timestamp_seconds",
+            "Expiry of the current workload certificate",
+            cert_expiry.clone(),
+        );
+        Self {
+            registry,
+            requests,
+            request_duration,
+            retries,
+            overflow,
+            ejections,
+            tcp_connections,
+            config_version,
+            config_nacks,
+            cert_expiry,
+        }
+    }
+}
+
+impl Metrics {
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        // Writing to a String cannot fail.
+        let _ = prometheus_client::encoding::text::encode(&mut out, &self.registry);
+        out
+    }
+
+    pub fn set_version(&self, version: &str) {
+        self.config_version.clear();
+        self.config_version
+            .get_or_create(&VersionLabels {
+                version: version.to_owned(),
+            })
+            .set(1);
+    }
+}

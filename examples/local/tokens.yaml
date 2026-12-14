@@ -1,0 +1,4 @@
+# Demo-only workload tokens for local mode. Kubernetes uses TokenReview instead.
+tokens:
+  - { token: demo-client, namespace: demo, serviceAccount: client }
+  - { token: demo-echo, namespace: demo, serviceAccount: echo }

@@ -1,27 +1,185 @@
 # plexus-mesh
 
 A service mesh written in Rust, inspired by [Istio](https://istio.io). It has its
-own sidecar proxy in the role of Envoy, its own control plane in the role of istiod
-and its own config protocol. It is the L4/L7 companion to the
-[plexus](https://github.com/andreibadescu/plexus) CNI.
+own sidecar proxy in the role of Envoy, its own control plane in the role of istiod,
+its own config protocol (PXDS), a certificate authority and sidecar injection. It
+is the L4/L7 companion to the [plexus](https://github.com/andreibadescu/plexus) CNI.
 
-> **Status:** planning. The MVP plan is in
+> **Status:** MVP. The proxy, control plane, CA and injector work locally and on
+> kind. The plan and the evidence for each scenario are in
 > [`openspec/changes/mesh-mvp`](openspec/changes/mesh-mvp/proposal.md).
 
-## Goal
+## What it does
 
-Label a namespace and get mutual TLS between workloads, traffic splitting,
-retries, timeouts, circuit breaking and metrics, with no application changes.
-The same control plane and proxies also run on a laptop without Kubernetes.
+Label a namespace and its pods get a sidecar that gives them:
+
+- **mTLS with SPIFFE identities** (`spiffe://cluster.local/ns/<ns>/sa/<sa>`).
+  Short-lived certificates from the built-in CA rotate at half life, and each
+  client checks the server's identity. The mode is STRICT or PERMISSIVE.
+- **HTTP/1.1 and HTTP/2 routing** by host, path and headers, with weighted traffic
+  splitting between versions.
+- **Resilience**: retries, per-try and route timeouts, circuit breaking
+  (`maxRequests`, `maxConnections`, `maxPendingRequests`) and outlier ejection.
+- **Load balancing**: round robin, least request (power of two choices) or random.
+- **TCP proxying** and transparent capture with iptables. Unknown destinations
+  pass through unchanged.
+- **Observability**: Prometheus metrics, config dump, certificate info and
+  control plane views of connected proxies and NACKs.
+
+```text
+ plexus-control ── PXDS (gRPC, TLS) ──► plexus-proxy sidecars ◄── mTLS ──► sidecars
+   ├─ watches Services, EndpointSlices, Pods, TrafficRoute, DestinationPolicy
+   ├─ CA: signs CSRs for TokenReview-authenticated workloads
+   └─ webhook: injects plexus-init (iptables) + plexus-proxy (native sidecar)
+```
 
 | Component | Role |
 | --- | --- |
-| `plexus-proxy` | Sidecar proxy: HTTP/1.1 and HTTP/2 routing, load balancing, retries, timeouts, circuit breaking, TCP proxying, mTLS with SPIFFE identities, iptables capture, admin and metrics |
-| `plexus-control` | Control plane: Kubernetes or file sources, PXDS config streaming with ACK/NACK, certificate authority, sidecar injection webhook |
-| `plexus-api` | Protobuf contract between them |
+| [`plexus-proxy`](crates/plexus-proxy) | Sidecar proxy and `init-iptables` |
+| [`plexus-control`](crates/plexus-control) | Control plane: `local` (YAML file) or `kubernetes` mode, CA, injector |
+| [`plexus-api`](crates/plexus-api) | Protobuf contract: `Discovery.Stream` and `Certificates.Sign` |
+| [`plexus-identity`](crates/plexus-identity) | SPIFFE IDs, CA, rustls verifiers |
+| [`plexus-echo`](crates/plexus-echo) | Test-only echo server and client |
 
 Out of scope for the MVP: Envoy xDS compatibility, gateways, multi-cluster,
-authorization policies, WebSockets, tracing exporters. The proposal has the full list.
+authorization policies, WebSockets and tracing exporters. The
+[proposal](openspec/changes/mesh-mvp/proposal.md) has the full list.
+
+## Try it locally
+
+Two app versions, each behind a proxy, called through a client proxy, with STRICT
+mTLS and an 80/20 split ([mesh.yaml](examples/local/mesh.yaml)):
+
+```sh
+scripts/dev examples/local/demo.sh
+```
+
+```text
+== 100 requests to echo.demo:8080 through the client proxy (80/20 split, mTLS)
+83 200 v1
+17 200 v2
+== Plaintext straight to a server proxy is refused in STRICT mode
+1 error
+== Peer identities seen by the v1 server proxy
+plexus_tcp_connections_total{listener="inbound",mtls="true",peer_identity="spiffe://cluster.local/ns/demo/sa/client"} 1
+```
+
+## Install on Kubernetes
+
+Needs Kubernetes 1.29 or later (native sidecars). Build and load the images
+(`deploy/Dockerfile`, targets `proxy`, `control` and `echo`), then:
+
+```sh
+kubectl apply -f deploy/crds.yaml
+kubectl apply -f deploy/plexus-control.yaml
+kubectl -n plexus-system set env deploy/plexus-control PLEXUS_MTLS_MODE=strict  # optional
+kubectl label namespace demo plexus-injection=enabled
+```
+
+Opt a pod out with the annotation `plexus.dev/inject: "false"`. Name service ports
+`http`, `http2` or `grpc`, or set `appProtocol`. Other ports are treated as TCP.
+
+```yaml
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: DestinationPolicy
+metadata: { name: echo, namespace: demo }
+spec:
+  host: echo
+  loadBalancer: LEAST_REQUEST
+  connectionPool: { maxRequests: 100, connectTimeout: 2s }
+  outlierDetection: { consecutiveErrors: 5, baseEjectionTime: 30s, maxEjectionPercent: 50 }
+  subsets:
+    - { name: v1, labels: { version: v1 } }
+    - { name: v2, labels: { version: v2 } }
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: TrafficRoute
+metadata: { name: echo, namespace: demo }
+spec:
+  hosts: [echo]
+  http:
+    - matches: [{ headers: { x-canary: { exact: "1" } } }]
+      route: [{ host: echo, subset: v2 }]
+    - route:
+        - { host: echo, subset: v1, weight: 80 }
+        - { host: echo, subset: v2, weight: 20 }
+      timeout: 2s
+      retries: { attempts: 2, perTryTimeout: 500ms, retryOn: "5xx,connect-failure" }
+```
+
+### Ports
+
+| Port | Where | Purpose |
+| --- | --- | --- |
+| 15001 | sidecar | Outbound capture |
+| 15006 | sidecar | Inbound capture (mTLS termination) |
+| 15000 | sidecar, localhost | Admin: `/ready`, `/config_dump`, `/certs`, `/stats/prometheus` |
+| 15021 | sidecar | `/healthz/ready` and rewritten kubelet probes (`/app-health/...`) |
+| 15010 | control plane | PXDS and CA (gRPC over TLS) |
+| 15014 | control plane | `/ready`, `/debug/proxies`, `/metrics` |
+| 15017 | control plane | Injection webhook (Service port 443) |
+
+### CA backup and recovery
+
+The mesh root lives in the Secret `plexus-system/plexus-ca`. It is created on first
+start, or you can create it beforehand with `root.pem` and `root-key.pem` to bring
+your own root. Back it up:
+
+```sh
+kubectl -n plexus-system get secret plexus-ca -o yaml > plexus-ca.backup.yaml  # store securely
+```
+
+If the Secret is lost, the control plane creates a new root. Sidecars keep serving
+with their current certificates, but they cannot reconnect or renew, because their
+injected bootstrap root no longer matches. Restore the backup, or re-inject with
+`kubectl rollout restart deployment -n <namespace>`.
+
+### Security notes
+
+- Kubelet `httpGet` and `tcpSocket` probes are rewritten to go through the proxy,
+  so STRICT mode stays on for the application port. gRPC and HTTPS probe ports are
+  excluded from capture.
+- In PERMISSIVE mode, server-first protocols wait 5 seconds for the protocol
+  sniffer before being treated as plaintext.
+- Capture is IPv4 only.
+
+## Develop
+
+Nothing is installed on the Mac beyond Git and Colima with the Docker CLI.
+Everything else runs in the pinned dev container (`tools/dev`) inside the
+`plexus-mesh` Colima profile. The container has no network unless `--net` is given.
+
+```sh
+colima start --profile plexus-mesh --cpu 6 --memory 8 --vm-type vz \
+  --mount "$HOME/p/plexus-mesh:w" --mount "$HOME/p/project-starter" --activate=false
+export DOCKER_CONTEXT=colima-plexus-mesh
+scripts/dev --net cargo fetch --locked        # downloads only
+scripts/dev --net cargo deny fetch db         # advisory database for ./check security
+```
+
+| When | Command |
+| --- | --- |
+| Formatting and lint during development | `scripts/dev ./check style` |
+| Ordinary change (lint, build, unit and integration tests, OpenSpec) | `scripts/dev ./check` |
+| Dependencies (adds `cargo deny`, Trivy source scan) | `scripts/dev ./check security` |
+| Focused tests | `scripts/dev cargo test -p plexus-e2e -- route_` |
+| Kubernetes end to end (disposable Lima VM, about 10 minutes) | `test/kind/run.sh` |
+| Regenerate CRDs | `scripts/dev sh -c 'cargo run -q -p plexus-control -- crds > deploy/crds.yaml'` |
+
+Dependencies resolve with a publish-time cut-off of at least 7 days. To update
+them, run:
+
+```sh
+scripts/dev --net sh -c 'RUSTC_BOOTSTRAP=1 cargo update -Zunstable-options --publish-time "$(date -u -d "-7 days" +%Y-%m-%dT%H:%M:%SZ)"'
+```
+
+`test/kind/run.sh` builds the images in the Colima profile, then creates a Lima
+VM with `--mount-none` and copies in only the image archive and test files. It
+runs kind v0.33.0 with Kubernetes v1.36.4 (both pinned by checksum) and deletes the
+VM and the archive at the end.
+
+Planned work follows [AGENTS.md](AGENTS.md): one OpenSpec change, an
+independent review, then `./flow NAME ready SHA`.
 
 ## Roadmap
 
@@ -30,22 +188,8 @@ authorization policies, WebSockets, tracing exporters. The proposal has the full
 | MVP | Proxy, control plane, CA, injection, kind end-to-end test |
 | Policy | Per-namespace mTLS, authorization policies, JWT |
 | Gateways | Ingress and egress gateways |
-| Efficiency | Delta config updates, sidecar scoping, HTTP/2 between proxies |
+| Efficiency | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
 | Ambient | Node-level L4 proxy integrated with the plexus CNI |
-
-## Develop
-
-Nothing is installed on the Mac beyond Git and Colima with the Docker CLI.
-Everything else runs in a pinned dev container (`tools/dev`) inside the
-`plexus-mesh` Colima profile, and the container has no network by default.
-
-```sh
-colima start --profile plexus-mesh --cpu 6 --memory 8 --vm-type vz \
-  --mount "$HOME/p/plexus-mesh:w" --mount "$HOME/p/project-starter" --activate=false
-export DOCKER_CONTEXT=colima-plexus-mesh
-scripts/dev --net cargo fetch --locked   # downloads only
-scripts/dev ./check                      # strict build, lint, tests, OpenSpec
-```
 
 ## License
 

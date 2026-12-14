@@ -7,16 +7,21 @@ fail() { printf '%s\n' "$*" >&2; exit 2; }
 # Use native quiet flags. Keep test totals, skips, warnings and failure details.
 # Run tools directly. No output filters or pipelines that hide a failing exit.
 strict_build() {
-    fail 'Strict compile, type or schema checks are unconfigured. Edit strict_build in quality.'
+    cargo build --locked --workspace --all-targets --quiet
 }
 strict_lint() {
-    fail 'Strict lint and formatting are unconfigured. Use check-only commands in strict_lint.'
+    cargo fmt --all --check
+    cargo clippy --locked --workspace --all-targets --quiet -- -D warnings
+    markdownlint-cli2 '**/*.md' '#tools/dev/node'
+    shellcheck scripts/dev tools/dev/fetch.sh test/kind/*.sh
+    hadolint tools/dev/Dockerfile deploy/Dockerfile
 }
 project_tests() {
-    fail 'Tests are unconfigured. Edit project_tests in quality.'
+    cargo test --locked --workspace --quiet
 }
 
 (strict_lint)
 [ "$1" != style ] || exit 0
 (strict_build)
 (project_tests)
+[ "$1" != security ] || cargo deny --frozen check

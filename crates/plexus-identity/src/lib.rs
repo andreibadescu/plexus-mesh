@@ -1,0 +1,13 @@
+//! Workload identity for plexus-mesh: SPIFFE IDs, the certificate authority and
+//! the rustls pieces that make proxies verify each other by SPIFFE ID.
+
+mod ca;
+mod spiffe;
+mod tls;
+
+pub use ca::{Ca, IssuedKey};
+pub use spiffe::{SpiffeId, uri_sans};
+pub use tls::{
+    CertStore, MESH_ALPN, WorkloadCert, client_config, generate_csr, parse_certs, peer_identity,
+    provider, server_config,
+};

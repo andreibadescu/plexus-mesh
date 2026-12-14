@@ -1,0 +1,191 @@
+//! plexus-proxy: the plexus-mesh sidecar (the Envoy role).
+
+pub mod admin;
+pub mod cluster;
+pub mod config;
+pub mod control;
+pub mod http;
+pub mod inbound;
+pub mod iptables;
+pub mod listener;
+pub mod metrics;
+pub mod router;
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use plexus_api::v1::Node;
+use plexus_identity::CertStore;
+use rustls::ServerConfig;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use crate::cluster::ClusterManager;
+use crate::config::{Config, ListenerCfg};
+pub use crate::control::TokenSource;
+use crate::metrics::Metrics;
+
+struct Running {
+    cfg: Arc<ArcSwap<ListenerCfg>>,
+    task: JoinHandle<()>,
+}
+
+/// Everything a running proxy shares between listeners and control loops.
+pub struct ProxyState {
+    pub config: ArcSwap<Config>,
+    pub version: ArcSwap<String>,
+    pub clusters: ClusterManager,
+    pub metrics: Arc<Metrics>,
+    pub certs: Arc<CertStore>,
+    pub(crate) inbound_tls: Arc<ServerConfig>,
+    listeners: tokio::sync::Mutex<HashMap<SocketAddr, Running>>,
+    ready: AtomicBool,
+}
+
+impl ProxyState {
+    pub fn new(certs: Arc<CertStore>) -> Result<Arc<Self>> {
+        let metrics = Arc::new(Metrics::default());
+        Ok(Arc::new(Self {
+            config: ArcSwap::from_pointee(Config::default()),
+            version: ArcSwap::from_pointee(String::new()),
+            clusters: ClusterManager::new(certs.clone(), metrics.clone()),
+            metrics,
+            inbound_tls: plexus_identity::server_config(&certs)?,
+            certs,
+            listeners: tokio::sync::Mutex::new(HashMap::new()),
+            ready: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Apply a config atomically. New listeners are bound before anything
+    /// changes; on any error the previous config stays in effect.
+    pub async fn apply(self: &Arc<Self>, version: &str, cfg: Config) -> Result<()> {
+        let mut running = self.listeners.lock().await;
+        let prepared = self.clusters.prepare(&cfg.clusters)?;
+        let mut bound = Vec::new();
+        for l in &cfg.listeners {
+            if !running.contains_key(&l.addr) {
+                let socket = TcpListener::bind(l.addr)
+                    .await
+                    .with_context(|| format!("listener {}: bind {}", l.name, l.addr))?;
+                bound.push((l.clone(), socket));
+            }
+        }
+
+        self.clusters.publish(prepared);
+        let wanted: HashSet<SocketAddr> = cfg.listeners.iter().map(|l| l.addr).collect();
+        for l in &cfg.listeners {
+            if let Some(r) = running.get(&l.addr) {
+                r.cfg.store(Arc::new(l.clone()));
+            }
+        }
+        running.retain(|addr, r| {
+            let keep = wanted.contains(addr);
+            if !keep {
+                // Stops accepting; connections already accepted keep running.
+                r.task.abort();
+            }
+            keep
+        });
+        self.config.store(Arc::new(cfg));
+        for (l, socket) in bound {
+            let shared = Arc::new(ArcSwap::from_pointee(l.clone()));
+            let task = listener::spawn(self.clone(), socket, shared.clone());
+            running.insert(l.addr, Running { cfg: shared, task });
+        }
+        self.version.store(Arc::new(version.to_owned()));
+        self.metrics.set_version(version);
+        self.ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn stop_listeners(&self) {
+        for (_, r) in self.listeners.lock().await.drain() {
+            r.task.abort();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyOptions {
+    pub node: Node,
+    /// `https://host:port` of the control plane.
+    pub control_plane: String,
+    /// DNS name in the control plane's serving certificate.
+    pub control_plane_name: String,
+    /// Root that signed the control plane's certificate.
+    pub ca_root_pem: String,
+    pub token: TokenSource,
+    pub trust_domain: String,
+    pub admin_addr: SocketAddr,
+    pub health_addr: Option<SocketAddr>,
+    pub cert_ttl: Duration,
+    pub drain: Duration,
+    /// Application probes served on the health port (`/app-health/...`).
+    pub app_probes: admin::AppProbes,
+}
+
+/// Run a proxy until `shutdown` resolves.
+pub async fn run(opts: ProxyOptions, shutdown: impl Future<Output = ()>) -> Result<()> {
+    let certs = CertStore::new(&opts.trust_domain);
+    certs.set_trust_bundle(&opts.ca_root_pem)?;
+    let state = ProxyState::new(certs)?;
+
+    let mut tasks = vec![tokio::spawn(admin::serve(
+        state.clone(),
+        admin::bind(opts.admin_addr).await?,
+        true,
+        Arc::new(admin::AppProbes::new()),
+    ))];
+    if let Some(addr) = opts.health_addr {
+        tasks.push(tokio::spawn(admin::serve(
+            state.clone(),
+            admin::bind(addr).await?,
+            false,
+            Arc::new(opts.app_probes.clone()),
+        )));
+    }
+
+    let channel = control::channel(
+        &opts.control_plane,
+        &opts.control_plane_name,
+        &opts.ca_root_pem,
+    )?;
+    let work = async {
+        control::first_cert(&state, &channel, &opts.token, opts.cert_ttl).await;
+        tasks.push(tokio::spawn(control::rotate(
+            state.clone(),
+            channel.clone(),
+            opts.token.clone(),
+            opts.cert_ttl,
+        )));
+        control::discovery(
+            state.clone(),
+            channel.clone(),
+            opts.token.clone(),
+            opts.node.clone(),
+        )
+        .await;
+    };
+    tokio::select! {
+        () = work => {}
+        () = shutdown => {}
+    }
+    tracing::info!(drain = ?opts.drain, "shutting down");
+    state.stop_listeners().await;
+    tokio::time::sleep(opts.drain).await;
+    for t in tasks {
+        t.abort();
+    }
+    Ok(())
+}

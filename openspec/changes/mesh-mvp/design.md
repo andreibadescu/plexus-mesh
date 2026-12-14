@@ -40,8 +40,9 @@ own and can test end to end.
 Main dependencies: tokio, hyper 1 with hyper-util, rustls with the ring provider
 and tokio-rustls, rustls-webpki, rcgen, x509-parser, tonic and prost, kube and
 k8s-openapi, prometheus-client, serde and serde_yaml, clap and tracing. Versions
-are locked in `Cargo.lock` and resolved with a publish-time cut-off at least 7 days
-before resolution.
+are locked in `Cargo.lock`, resolved with cargo's `--publish-time` cut-off, at
+least 7 days before resolution. serde_json is 1.0.157 for RUSTSEC-2026-0649 and
+RUSTSEC-2026-0650, which `cargo deny` checks in `./check security`.
 
 ## Decisions
 
@@ -178,9 +179,14 @@ PERMISSIVE, and the connection is closed when it is STRICT.
     containers only after the proxy has a certificate and config (needs 1.29 or later);
   - a projected service account token with audience `plexus-mesh`, the root CA
     PEM and pod metadata through the downward API.
-- Probe ports: the injector adds ports used by `httpGet` or `tcpSocket` probes to
-  the inbound exclusion list, so kubelet probes bypass mTLS. Users can add more
-  with the `plexus.dev/exclude-inbound-ports` annotation.
+- Probes: kubelet probes come from the node in plaintext, so STRICT mode would
+  refuse them. The injector rewrites `httpGet` and `tcpSocket` probes to
+  `:15021/app-health/<container>/<kind>`. The original targets go to the proxy in
+  `PLEXUS_APP_PROBES`, and the proxy runs them against `127.0.0.1`, where its own
+  traffic is not captured. Excluding probe ports from capture was rejected because
+  probes usually share the service port, which would then bypass mTLS. gRPC and
+  HTTPS probes cannot be rewritten, so their ports are excluded. Users can exclude
+  more ports with the `plexus.dev/exclude-inbound-ports` annotation.
 - The webhook serving certificate is issued by the mesh CA. On start the control
   plane patches the webhook configuration's `caBundle`.
 
@@ -196,8 +202,8 @@ PERMISSIVE, and the connection is closed when it is STRICT.
 ### Observability
 
 - Admin `127.0.0.1:15000`: `/ready`, `/config_dump` (JSON), `/certs` (serial and
-  expiry) and `/stats/prometheus`. Health `0.0.0.0:15021/healthz/ready` is the only
-  admin path reachable from outside the pod.
+  expiry) and `/stats/prometheus`. Health `0.0.0.0:15021` serves only
+  `/healthz/ready` and the rewritten `/app-health/...` probes.
 - Metrics: `plexus_requests_total{listener,cluster,code}`,
   `plexus_request_duration_seconds`, `plexus_upstream_retries_total`,
   `plexus_upstream_overflow_total`, `plexus_outlier_ejections_total`,
@@ -211,7 +217,8 @@ PERMISSIVE, and the connection is closed when it is STRICT.
 - Unit tests next to each module (matching, load balancing, outlier ejection,
   iptables rules, translation, CA signing, verifiers, injection patch).
 - `plexus-e2e` runs the real control plane library (file source, local CA,
-  static tokens), real proxies and echo servers on 127.0.0.1 ephemeral ports. It
+  static tokens) on its own runtime, so that stopping it closes connections like a
+  process exit. It also runs real proxies and echo servers on 127.0.0.1 ephemeral ports. It
   covers routing, splits, retries, timeouts, circuit breaking, mTLS, NACK,
   control plane restart and rotation. It needs no network beyond loopback, so it
   runs inside the network-less dev container through `./check`.
@@ -224,8 +231,11 @@ PERMISSIVE, and the connection is closed when it is STRICT.
 
 - **Startup ordering**: native sidecars need Kubernetes 1.29 or later. Older
   clusters are not supported.
-- **Probe rewriting**: excluding probe ports means probe traffic is not mTLS.
-  This is accepted for the MVP and documented.
+- **Probe rewriting**: gRPC and HTTPS probe ports are excluded from capture, so
+  those ports bypass mTLS. Prefer `httpGet` probes on meshed workloads.
+- **Crypto provider**: rustls deprecates the ring provider for lacking post-quantum
+  key exchange. ring keeps static musl builds free of the aws-lc C toolchain.
+  Moving to aws-lc-rs is a follow-up.
 - **Single control plane replica**: proxies keep their last config during an
   outage but cannot renew certificates. A 24 h TTL gives a wide window.
 - **iptables backend**: the init image uses the Debian `iptables` (nft backend).

@@ -1,0 +1,365 @@
+//! PXDS discovery and certificate gRPC services, plus the debug HTTP server.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use plexus_api::v1::certificates_server::Certificates;
+use plexus_api::v1::discovery_server::Discovery;
+use plexus_api::v1::{DiscoveryRequest, DiscoveryResponse, Node, SignRequest, SignResponse};
+use plexus_identity::{Ca, SpiffeId};
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Registry;
+use serde::Serialize;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
+
+use crate::auth::{Authenticator, authenticate};
+use crate::model::Mesh;
+use crate::translate;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxyStatus {
+    pub id: String,
+    pub namespace: String,
+    pub identity: String,
+    pub connected_since: u64,
+    pub sent_version: String,
+    pub acked_version: String,
+    pub last_nack: Option<Nack>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Nack {
+    pub version: String,
+    pub error: String,
+}
+
+#[derive(Debug, Default)]
+pub struct ControlMetrics {
+    registry: Registry,
+    pub pushes: Counter,
+    pub nacks: Counter,
+    pub certificates: Counter,
+    pub connected: Gauge,
+}
+
+impl ControlMetrics {
+    fn new() -> Self {
+        let mut m = Self::default();
+        let (pushes, nacks, certs, connected) = (
+            m.pushes.clone(),
+            m.nacks.clone(),
+            m.certificates.clone(),
+            m.connected.clone(),
+        );
+        m.registry.register(
+            "plexus_control_pushes",
+            "Config versions sent to proxies",
+            pushes,
+        );
+        m.registry.register(
+            "plexus_control_nacks",
+            "Config versions rejected by proxies",
+            nacks,
+        );
+        m.registry.register(
+            "plexus_control_certificates_issued",
+            "Workload certificates issued",
+            certs,
+        );
+        m.registry.register(
+            "plexus_control_connected_proxies",
+            "Proxies with an open stream",
+            connected,
+        );
+        m
+    }
+
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        let _ = prometheus_client::encoding::text::encode(&mut out, &self.registry);
+        out
+    }
+}
+
+pub struct ControlState {
+    pub mesh: watch::Receiver<Arc<Mesh>>,
+    pub auth: Arc<dyn Authenticator>,
+    pub ca: Arc<Ca>,
+    pub trust_domain: String,
+    pub max_cert_ttl: Duration,
+    pub proxies: Mutex<BTreeMap<u64, ProxyStatus>>,
+    pub metrics: ControlMetrics,
+    next_stream: AtomicU64,
+}
+
+impl ControlState {
+    pub fn new(
+        mesh: watch::Receiver<Arc<Mesh>>,
+        auth: Arc<dyn Authenticator>,
+        ca: Arc<Ca>,
+        trust_domain: String,
+        max_cert_ttl: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            mesh,
+            auth,
+            ca,
+            trust_domain,
+            max_cert_ttl,
+            proxies: Mutex::new(BTreeMap::new()),
+            metrics: ControlMetrics::new(),
+            next_stream: AtomicU64::new(1),
+        })
+    }
+
+    fn update(&self, stream: u64, f: impl FnOnce(&mut ProxyStatus)) {
+        if let Some(p) = self
+            .proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&stream)
+        {
+            f(p);
+        }
+    }
+
+    pub fn proxy_statuses(&self) -> Vec<ProxyStatus> {
+        self.proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Clone)]
+pub struct DiscoveryService(pub Arc<ControlState>);
+
+#[tonic::async_trait]
+impl Discovery for DiscoveryService {
+    type StreamStream = ReceiverStream<Result<DiscoveryResponse, Status>>;
+
+    async fn stream(
+        &self,
+        req: Request<Streaming<DiscoveryRequest>>,
+    ) -> Result<Response<Self::StreamStream>, Status> {
+        let state = self.0.clone();
+        let workload = authenticate(state.auth.as_ref(), &req).await?;
+        let mut inbound = req.into_inner();
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("empty stream"))?;
+        let node: Node = first
+            .node
+            .ok_or_else(|| Status::invalid_argument("first request must carry the node"))?;
+        if node.namespace != workload.namespace {
+            return Err(Status::permission_denied(format!(
+                "token for namespace {} cannot request config for namespace {}",
+                workload.namespace, node.namespace
+            )));
+        }
+        let identity = SpiffeId::new(
+            &state.trust_domain,
+            &workload.namespace,
+            &workload.service_account,
+        );
+        let stream_id = state.next_stream.fetch_add(1, Ordering::Relaxed);
+        state
+            .proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                stream_id,
+                ProxyStatus {
+                    id: node.id.clone(),
+                    namespace: node.namespace.clone(),
+                    identity: identity.to_string(),
+                    connected_since: now_secs(),
+                    sent_version: String::new(),
+                    acked_version: first.version_info.clone(),
+                    last_nack: None,
+                },
+            );
+        state.metrics.connected.inc();
+        tracing::info!(proxy = %node.id, %identity, "proxy connected");
+
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            serve_stream(
+                &state,
+                stream_id,
+                &node,
+                first.version_info,
+                &mut inbound,
+                tx,
+            )
+            .await;
+            state
+                .proxies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&stream_id);
+            state.metrics.connected.dec();
+            tracing::info!(proxy = %node.id, "proxy disconnected");
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+async fn serve_stream(
+    state: &ControlState,
+    stream_id: u64,
+    node: &Node,
+    proxy_version: String,
+    inbound: &mut Streaming<DiscoveryRequest>,
+    tx: mpsc::Sender<Result<DiscoveryResponse, Status>>,
+) {
+    let mut mesh = state.mesh.clone();
+    // The version the proxy runs or was last sent, and one it rejected.
+    let mut current = proxy_version;
+    let mut rejected = String::new();
+    let mut pending: BTreeMap<String, String> = BTreeMap::new();
+    let mut nonce = 0u64;
+    let mut dirty = true;
+    loop {
+        if dirty {
+            dirty = false;
+            let model = mesh.borrow_and_update().clone();
+            let cfg = translate::proxy_config(&model, &node.id, &node.namespace);
+            let version = translate::version(&cfg);
+            if version != current && version != rejected {
+                nonce += 1;
+                let n = nonce.to_string();
+                pending.insert(n.clone(), version.clone());
+                let resp = DiscoveryResponse {
+                    version_info: version.clone(),
+                    nonce: n,
+                    config: Some(cfg),
+                };
+                if tx.send(Ok(resp)).await.is_err() {
+                    return;
+                }
+                state.metrics.pushes.inc();
+                state.update(stream_id, |p| p.sent_version = version.clone());
+                current = version;
+            }
+        }
+        tokio::select! {
+            changed = mesh.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                dirty = true;
+            }
+            msg = inbound.message() => {
+                let Ok(Some(req)) = msg else { return };
+                let version = pending.remove(&req.response_nonce).unwrap_or_default();
+                if req.error_detail.is_empty() {
+                    state.update(stream_id, |p| p.acked_version = req.version_info.clone());
+                } else {
+                    state.metrics.nacks.inc();
+                    tracing::warn!(proxy = %node.id, %version, error = %req.error_detail, "config rejected by proxy");
+                    rejected = version.clone();
+                    current = req.version_info.clone();
+                    state.update(stream_id, |p| {
+                        p.acked_version = req.version_info.clone();
+                        p.last_nack = Some(Nack { version, error: req.error_detail.clone() });
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CertificateService(pub Arc<ControlState>);
+
+#[tonic::async_trait]
+impl Certificates for CertificateService {
+    async fn sign(&self, req: Request<SignRequest>) -> Result<Response<SignResponse>, Status> {
+        let state = &self.0;
+        let workload = authenticate(state.auth.as_ref(), &req).await?;
+        let r = req.into_inner();
+        let requested = if r.ttl_seconds == 0 {
+            state.max_cert_ttl
+        } else {
+            Duration::from_secs(u64::from(r.ttl_seconds))
+        };
+        let ttl = requested.clamp(Duration::from_secs(1), state.max_cert_ttl);
+        let id = SpiffeId::new(
+            &state.trust_domain,
+            &workload.namespace,
+            &workload.service_account,
+        );
+        let chain = state
+            .ca
+            .sign_workload(&r.csr_pem, &id, ttl)
+            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+        state.metrics.certificates.inc();
+        tracing::debug!(%id, ?ttl, "certificate issued");
+        Ok(Response::new(SignResponse {
+            cert_chain_pem: chain,
+            trust_bundle_pem: state.ca.root_pem().to_owned(),
+        }))
+    }
+}
+
+fn reply(status: u16, content_type: &str, body: String) -> hyper::Response<Full<Bytes>> {
+    let mut r = hyper::Response::new(Full::new(Bytes::from(body)));
+    *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::OK);
+    if let Ok(v) = content_type.parse() {
+        r.headers_mut().insert(hyper::header::CONTENT_TYPE, v);
+    }
+    r
+}
+
+/// `/ready`, `/debug/proxies` and `/metrics`.
+pub async fn serve_debug(state: Arc<ControlState>, listener: TcpListener) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let svc = service_fn(move |req: hyper::Request<Incoming>| {
+                let state = state.clone();
+                async move {
+                    let resp = match req.uri().path() {
+                        "/ready" => reply(200, "text/plain", "ready\n".into()),
+                        "/debug/proxies" => reply(
+                            200,
+                            "application/json",
+                            serde_json::to_string(&state.proxy_statuses()).unwrap_or_default(),
+                        ),
+                        "/metrics" => reply(200, "text/plain", state.metrics.encode()),
+                        _ => reply(404, "text/plain", "not found\n".into()),
+                    };
+                    Ok::<_, Infallible>(resp)
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+    }
+}

@@ -1,0 +1,523 @@
+//! Mesh model -> per-proxy `ProxyConfig`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use plexus_api::v1 as pb;
+use plexus_identity::SpiffeId;
+use prost::Message;
+
+use crate::crd::{self, HttpRule, LoadBalancer};
+use crate::model::{AppProtocol, Mesh, MtlsMode, Named, Service, ServicePort, parse_duration};
+
+pub const OUTBOUND_CAPTURE_PORT: u32 = 15001;
+pub const INBOUND_CAPTURE_PORT: u32 = 15006;
+
+pub fn cluster_name(port: u16, subset: &str, fqdn: &str) -> String {
+    format!("outbound|{port}|{subset}|{fqdn}")
+}
+
+pub fn route_table_name(port: u16) -> String {
+    format!("outbound|{port}")
+}
+
+/// Stable version string for a config: a hash of its encoding.
+pub fn version(cfg: &pb::ProxyConfig) -> String {
+    let mut h = DefaultHasher::new();
+    cfg.encode_to_vec().hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+fn proto(p: AppProtocol) -> pb::Protocol {
+    match p {
+        AppProtocol::Http => pb::Protocol::Http1,
+        AppProtocol::Http2 => pb::Protocol::Http2,
+        AppProtocol::Tcp => pb::Protocol::Tcp,
+    }
+}
+
+fn ms(s: Option<&String>, what: &str) -> u32 {
+    s.and_then(|v| match parse_duration(v) {
+        Ok(d) => Some(u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
+        Err(e) => {
+            tracing::warn!("ignoring {what}: {e}");
+            None
+        }
+    })
+    .unwrap_or(0)
+}
+
+fn build_cluster(
+    mesh: &Mesh,
+    svc: &Service,
+    sp: &ServicePort,
+    policy: Option<&Named<crd::DestinationPolicySpec>>,
+    subset: Option<&crd::Subset>,
+) -> pb::Cluster {
+    let fqdn = svc.fqdn(&mesh.settings.cluster_domain);
+    let p = policy.map(|p| &p.spec);
+    let endpoints = svc
+        .endpoints
+        .iter()
+        .filter(|e| subset.is_none_or(|s| s.labels.iter().all(|(k, v)| e.labels.get(k) == Some(v))))
+        .map(|e| pb::Endpoint {
+            address: e.address.to_string(),
+            port: u32::from(e.target_port(sp)),
+            identities: match (&e.service_account, e.mesh) {
+                (Some(sa), true) => {
+                    vec![SpiffeId::new(&mesh.settings.trust_domain, &svc.namespace, sa).to_string()]
+                }
+                _ => Vec::new(),
+            },
+            labels: e
+                .labels
+                .iter()
+                .map(|(k, v)| pb::Label {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    let pool = p.and_then(|p| p.connection_pool.as_ref());
+    pb::Cluster {
+        name: cluster_name(sp.port, subset.map_or("", |s| s.name.as_str()), &fqdn),
+        protocol: proto(sp.protocol).into(),
+        lb_policy: match p.and_then(|p| p.load_balancer) {
+            Some(LoadBalancer::LeastRequest) => pb::LbPolicy::LeastRequest,
+            Some(LoadBalancer::Random) => pb::LbPolicy::Random,
+            _ => pb::LbPolicy::RoundRobin,
+        }
+        .into(),
+        endpoints,
+        connect_timeout_ms: ms(
+            pool.and_then(|c| c.connect_timeout.as_ref()),
+            "connectTimeout",
+        ),
+        circuit_breaker: pool.map(|c| pb::CircuitBreaker {
+            max_connections: c.max_connections,
+            max_pending_requests: c.max_pending_requests,
+            max_requests: c.max_requests,
+        }),
+        outlier_detection: p.and_then(|p| p.outlier_detection.as_ref()).map(|o| {
+            pb::OutlierDetection {
+                consecutive_errors: o.consecutive_errors,
+                base_ejection_ms: ms(o.base_ejection_time.as_ref(), "baseEjectionTime"),
+                max_ejection_percent: o.max_ejection_percent.unwrap_or(0),
+            }
+        }),
+    }
+}
+
+fn pb_match(m: Option<&crd::HttpMatch>) -> pb::RouteMatch {
+    let Some(m) = m else {
+        return pb::RouteMatch {
+            path: Some(pb::route_match::Path::Prefix("/".into())),
+            headers: vec![],
+        };
+    };
+    pb::RouteMatch {
+        path: Some(match m.path.as_ref().map(|p| (&p.exact, &p.prefix)) {
+            Some((Some(exact), _)) => pb::route_match::Path::Exact(exact.clone()),
+            Some((None, Some(prefix))) => pb::route_match::Path::Prefix(prefix.clone()),
+            _ => pb::route_match::Path::Prefix("/".into()),
+        }),
+        headers: m
+            .headers
+            .iter()
+            .map(|(name, h)| pb::HeaderMatch {
+                name: name.clone(),
+                value: Some(match &h.exact {
+                    Some(v) => pb::header_match::Value::Exact(v.clone()),
+                    None => pb::header_match::Value::Present(true),
+                }),
+            })
+            .collect(),
+    }
+}
+
+fn rule_action(
+    mesh: &Mesh,
+    ns: &str,
+    rule: &HttpRule,
+    port: u16,
+    clusters: &BTreeSet<String>,
+) -> Result<pb::RouteAction, String> {
+    let mut weighted = Vec::new();
+    for d in &rule.route {
+        let svc = mesh
+            .resolve(&d.host, ns)
+            .ok_or_else(|| format!("unknown host {:?}", d.host))?;
+        let dport = d.port.unwrap_or_else(|| {
+            if svc.ports.iter().any(|p| p.port == port) {
+                port
+            } else {
+                svc.ports.first().map_or(port, |p| p.port)
+            }
+        });
+        let name = cluster_name(
+            dport,
+            d.subset.as_deref().unwrap_or(""),
+            &svc.fqdn(&mesh.settings.cluster_domain),
+        );
+        if !clusters.contains(&name) {
+            return Err(format!("unknown subset or port for {:?}", d.host));
+        }
+        let weight = d.weight.unwrap_or(1);
+        if weight > 0 {
+            weighted.push(pb::WeightedCluster {
+                cluster: name,
+                weight,
+            });
+        }
+    }
+    if weighted.is_empty() {
+        return Err("no destination with a positive weight".into());
+    }
+    let parse = |s: Option<&String>| -> Result<u32, String> {
+        s.map(|v| parse_duration(v).map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    Ok(pb::RouteAction {
+        clusters: weighted,
+        timeout_ms: parse(rule.timeout.as_ref())?,
+        retry: rule
+            .retries
+            .as_ref()
+            .map(|r| {
+                Ok::<_, String>(pb::RetryPolicy {
+                    attempts: r.attempts,
+                    per_try_timeout_ms: parse(r.per_try_timeout.as_ref())?,
+                    retry_on: r
+                        .retry_on
+                        .as_deref()
+                        .unwrap_or("5xx")
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                })
+            })
+            .transpose()?,
+    })
+}
+
+fn virtual_host(
+    mesh: &Mesh,
+    svc: &Service,
+    sp: &ServicePort,
+    clusters: &BTreeSet<String>,
+) -> pb::VirtualHost {
+    let fqdn = svc.fqdn(&mesh.settings.cluster_domain);
+    let mut names = vec![
+        svc.name.clone(),
+        format!("{}.{}", svc.name, svc.namespace),
+        format!("{}.{}.svc", svc.name, svc.namespace),
+        fqdn.clone(),
+    ];
+    if let Some(vip) = svc.vip {
+        names.push(vip.to_string());
+    }
+    let domains = names
+        .iter()
+        .flat_map(|n| [n.clone(), format!("{n}:{}", sp.port)])
+        .collect();
+
+    let mut routes = Vec::new();
+    let traffic_route = mesh.routes.iter().find(|r| {
+        r.spec.hosts.iter().any(|h| {
+            mesh.resolve(h, &r.namespace)
+                .is_some_and(|s| s.name == svc.name && s.namespace == svc.namespace)
+        })
+    });
+    if let Some(tr) = traffic_route {
+        for (i, rule) in tr.spec.http.iter().enumerate() {
+            match rule_action(mesh, &tr.namespace, rule, sp.port, clusters) {
+                Ok(action) => {
+                    let matches: Vec<Option<&crd::HttpMatch>> = if rule.matches.is_empty() {
+                        vec![None]
+                    } else {
+                        rule.matches.iter().map(Some).collect()
+                    };
+                    for m in matches {
+                        routes.push(pb::Route {
+                            r#match: Some(pb_match(m)),
+                            action: Some(action.clone()),
+                        });
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(route = %format!("{}/{}", tr.namespace, tr.name), rule = i, "skipping rule: {e}")
+                }
+            }
+        }
+    }
+    routes.push(pb::Route {
+        r#match: Some(pb_match(None)),
+        action: Some(pb::RouteAction {
+            clusters: vec![pb::WeightedCluster {
+                cluster: cluster_name(sp.port, "", &fqdn),
+                weight: 1,
+            }],
+            ..Default::default()
+        }),
+    });
+    pb::VirtualHost {
+        name: format!("{fqdn}:{}", sp.port),
+        domains,
+        routes,
+    }
+}
+
+/// The complete config for the proxy with `node_id` in `namespace`.
+pub fn proxy_config(mesh: &Mesh, node_id: &str, namespace: &str) -> pb::ProxyConfig {
+    let mut clusters = BTreeMap::new();
+    for svc in &mesh.services {
+        let policy = mesh.policy_for(svc);
+        for sp in &svc.ports {
+            let c = build_cluster(mesh, svc, sp, policy, None);
+            clusters.insert(c.name.clone(), c);
+            for subset in policy.iter().flat_map(|p| p.spec.subsets.iter()) {
+                let c = build_cluster(mesh, svc, sp, policy, Some(subset));
+                clusters.insert(c.name.clone(), c);
+            }
+        }
+    }
+    let names: BTreeSet<String> = clusters.keys().cloned().collect();
+
+    let mut tables: BTreeMap<u16, Vec<pb::VirtualHost>> = BTreeMap::new();
+    let mut outbound = Vec::new();
+    for svc in &mesh.services {
+        let fqdn = svc.fqdn(&mesh.settings.cluster_domain);
+        for sp in &svc.ports {
+            if sp.protocol.is_http() {
+                tables
+                    .entry(sp.port)
+                    .or_default()
+                    .push(virtual_host(mesh, svc, sp, &names));
+            }
+            if let Some(vip) = svc.vip {
+                let (route_table, cluster) = if sp.protocol.is_http() {
+                    (route_table_name(sp.port), String::new())
+                } else {
+                    (String::new(), cluster_name(sp.port, "", &fqdn))
+                };
+                outbound.push(pb::OutboundService {
+                    address: vip.to_string(),
+                    port: u32::from(sp.port),
+                    protocol: proto(sp.protocol).into(),
+                    route_table,
+                    cluster,
+                });
+            }
+        }
+    }
+    outbound.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
+
+    let mut listeners = Vec::new();
+    if mesh.settings.capture {
+        listeners.push(pb::Listener {
+            name: "outbound".into(),
+            address: "0.0.0.0".into(),
+            port: OUTBOUND_CAPTURE_PORT,
+            kind: Some(pb::listener::Kind::OutboundCapture(
+                pb::OutboundCaptureListener {},
+            )),
+        });
+        listeners.push(pb::Listener {
+            name: "inbound".into(),
+            address: "0.0.0.0".into(),
+            port: INBOUND_CAPTURE_PORT,
+            kind: Some(pb::listener::Kind::Inbound(pb::InboundListener {
+                target_port: 0,
+            })),
+        });
+    }
+    if let Some(local) = mesh
+        .proxies
+        .iter()
+        .find(|p| p.id == node_id && p.namespace == namespace)
+    {
+        for l in &local.listeners {
+            let kind = if l.protocol.is_http() {
+                pb::listener::Kind::Http(pb::HttpListener {
+                    route_table: route_table_name(l.service_port),
+                })
+            } else {
+                let fqdn = l
+                    .service
+                    .as_deref()
+                    .and_then(|s| mesh.resolve(s, namespace))
+                    .map(|s| s.fqdn(&mesh.settings.cluster_domain))
+                    .unwrap_or_default();
+                pb::listener::Kind::Tcp(pb::TcpListener {
+                    cluster: cluster_name(l.service_port, "", &fqdn),
+                })
+            };
+            listeners.push(pb::Listener {
+                name: l.name.clone(),
+                address: l.address.clone(),
+                port: u32::from(l.port),
+                kind: Some(kind),
+            });
+        }
+        for i in &local.inbound {
+            listeners.push(pb::Listener {
+                name: i.name.clone(),
+                address: i.address.clone(),
+                port: u32::from(i.port),
+                kind: Some(pb::listener::Kind::Inbound(pb::InboundListener {
+                    target_port: u32::from(i.target_port),
+                })),
+            });
+        }
+    }
+
+    pb::ProxyConfig {
+        listeners,
+        route_tables: tables
+            .into_iter()
+            .map(|(port, virtual_hosts)| pb::RouteTable {
+                name: route_table_name(port),
+                virtual_hosts,
+            })
+            .collect(),
+        clusters: clusters.into_values().collect(),
+        outbound_services: outbound,
+        inbound: Some(pb::InboundPolicy {
+            mtls_mode: match mesh.settings.mtls_mode {
+                MtlsMode::Strict => pb::MtlsMode::Strict,
+                MtlsMode::Permissive => pb::MtlsMode::Permissive,
+            }
+            .into(),
+            trust_domain: mesh.settings.trust_domain.clone(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MESH: &str = r#"
+settings: { mtlsMode: STRICT }
+services:
+  - name: echo
+    namespace: demo
+    vip: 10.96.0.10
+    ports: [{ name: http, port: 8080, protocol: http }]
+    endpoints:
+      - { address: 10.0.0.1, port: 9080, labels: { version: v1 }, serviceAccount: echo, mesh: true }
+      - { address: 10.0.0.2, port: 9080, labels: { version: v2 } }
+  - name: db
+    namespace: demo
+    vip: 10.96.0.11
+    ports: [{ name: tcp, port: 5432, protocol: tcp }]
+    endpoints: [{ address: 10.0.0.3 }]
+routes:
+  - name: echo
+    namespace: demo
+    spec:
+      hosts: [echo]
+      http:
+        - matches: [{ path: { prefix: /canary }, headers: { x-canary: { exact: "1" } } }]
+          route: [{ host: echo, subset: v2 }]
+        - route: [{ host: echo, subset: v1, weight: 80 }, { host: echo, subset: v2, weight: 20 }]
+          timeout: 2s
+          retries: { attempts: 2, perTryTimeout: 500ms, retryOn: "5xx,connect-failure" }
+        - route: [{ host: missing }]
+policies:
+  - name: echo
+    namespace: demo
+    spec:
+      host: echo.demo.svc.cluster.local
+      loadBalancer: LEAST_REQUEST
+      connectionPool: { maxRequests: 10 }
+      subsets:
+        - { name: v1, labels: { version: v1 } }
+        - { name: v2, labels: { version: v2 } }
+proxies:
+  - id: client
+    namespace: demo
+    listeners: [{ name: echo, port: 15101, protocol: http, servicePort: 8080 }]
+"#;
+
+    fn mesh() -> Mesh {
+        let mut m: Mesh = serde_yaml::from_str(MESH).unwrap();
+        m.normalize();
+        m
+    }
+
+    #[test]
+    fn clusters_subsets_and_identities() {
+        let cfg = proxy_config(&mesh(), "client", "demo");
+        let names: Vec<&str> = cfg.clusters.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "outbound|5432||db.demo.svc.cluster.local",
+                "outbound|8080|v1|echo.demo.svc.cluster.local",
+                "outbound|8080|v2|echo.demo.svc.cluster.local",
+                "outbound|8080||echo.demo.svc.cluster.local",
+            ]
+        );
+        let v1 = &cfg.clusters[1];
+        assert_eq!(v1.endpoints.len(), 1);
+        assert_eq!(
+            v1.endpoints[0].identities,
+            ["spiffe://cluster.local/ns/demo/sa/echo"]
+        );
+        assert_eq!(v1.lb_policy(), pb::LbPolicy::LeastRequest);
+        assert_eq!(v1.circuit_breaker.unwrap().max_requests, 10);
+        let v2 = &cfg.clusters[2];
+        assert!(
+            v2.endpoints[0].identities.is_empty(),
+            "endpoint without sidecar stays plaintext"
+        );
+    }
+
+    #[test]
+    fn routes_follow_traffic_route_and_skip_invalid_rules() {
+        let cfg = proxy_config(&mesh(), "client", "demo");
+        assert_eq!(cfg.route_tables.len(), 1);
+        let vh = &cfg.route_tables[0].virtual_hosts[0];
+        assert!(vh.domains.contains(&"echo.demo:8080".to_string()));
+        assert!(vh.domains.contains(&"10.96.0.10:8080".to_string()));
+        // canary rule, weighted rule, default; the rule with an unknown host is skipped.
+        assert_eq!(vh.routes.len(), 3);
+        let split = vh.routes[1].action.as_ref().unwrap();
+        let weights: Vec<u32> = split.clusters.iter().map(|c| c.weight).collect();
+        assert_eq!(weights, [80, 20]);
+        assert_eq!(split.timeout_ms, 2000);
+        let retry = split.retry.as_ref().unwrap();
+        assert_eq!((retry.attempts, retry.per_try_timeout_ms), (2, 500));
+        assert_eq!(retry.retry_on, ["5xx", "connect-failure"]);
+    }
+
+    #[test]
+    fn listeners_and_outbound_services() {
+        let mut m = mesh();
+        let local = proxy_config(&m, "client", "demo");
+        assert_eq!(local.listeners.len(), 1);
+        assert_eq!(local.outbound_services.len(), 2);
+        assert_eq!(local.inbound.unwrap().mtls_mode(), pb::MtlsMode::Strict);
+        m.settings.capture = true;
+        let sidecar = proxy_config(&m, "web-1.demo", "demo");
+        let ports: Vec<u32> = sidecar.listeners.iter().map(|l| l.port).collect();
+        assert_eq!(ports, [15001, 15006]);
+        // Every proxy gets the same bytes for the same model.
+        assert_eq!(
+            version(&sidecar),
+            version(&proxy_config(&m, "web-1.demo", "demo"))
+        );
+    }
+
+    #[test]
+    fn proxy_accepts_generated_config() {
+        let mut m = mesh();
+        plexus_proxy::config::Config::try_from(proxy_config(&m, "client", "demo")).unwrap();
+        m.settings.capture = true;
+        plexus_proxy::config::Config::try_from(proxy_config(&m, "web-1.demo", "demo")).unwrap();
+    }
+}

@@ -15,7 +15,7 @@
 
 ## 3. Proxy
 
-- [ ] 3.1 Validated config model (`TryFrom` protobuf, YAML bootstrap) with reference checks
+- [ ] 3.1 Validated config model (`TryFrom` protobuf) with reference checks
 - [ ] 3.2 Router: virtual hosts, path and header matching, weighted clusters, unit tests
 - [ ] 3.3 Cluster manager: endpoints, load balancers, outlier detection, circuit breakers, pools
   for HTTP/1.1 and HTTP/2, plain and mTLS connectors
@@ -25,10 +25,10 @@
   ALPN detection, STRICT and PERMISSIVE
 - [ ] 3.6 Atomic config apply with listener reconcile and drain; readiness
 - [ ] 3.7 PXDS client with ACK/NACK and reconnect backoff; CA client with rotation
-- [ ] 3.8 Admin and health servers, Prometheus metrics, `/config_dump`, `/certs`
+- [ ] 3.8 Admin and health servers, Prometheus metrics, `/config_dump`, `/certs`,
+  application probes on the health port
 - [ ] 3.9 `init-iptables` subcommand with pure rule generation and unit tests
-- [ ] 3.10 `plexus-proxy` binary: `run` (bootstrap file or control plane) and `init-iptables`,
-  graceful shutdown
+- [ ] 3.10 `plexus-proxy` binary: `run` and `init-iptables`, graceful shutdown
 
 ## 4. Control plane
 
@@ -38,9 +38,9 @@
 - [ ] 4.4 CA gRPC service and TLS serving certificate for the control plane
 - [ ] 4.5 Kubernetes source: reflectors, CRD types (`TrafficRoute`, `DestinationPolicy`),
   TokenReview authenticator, CA Secret storage
-- [ ] 4.6 Injection webhook: patch generation (init, native sidecar, token, probe exclusions,
+- [ ] 4.6 Injection webhook: patch generation (init, native sidecar, token, probe rewriting,
   opt-out), caBundle patching, unit tests
-- [ ] 4.7 `plexus-control` binary: `serve` (file or kubernetes) and `crds`; generate
+- [ ] 4.7 `plexus-control` binary: `local`, `kubernetes` and `crds`; generate
   `deploy/crds.yaml` and the test that compares it
 
 ## 5. Verification and delivery

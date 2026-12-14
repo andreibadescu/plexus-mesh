@@ -1,0 +1,10 @@
+//! In-process end-to-end tests: the real control plane (local mode), real
+//! proxies and echo servers talking over 127.0.0.1.
+
+// Test helpers panic on setup failures by design.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+mod config_distribution;
+mod proxy_traffic;
+mod workload_identity;
