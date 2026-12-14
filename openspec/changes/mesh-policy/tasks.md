@@ -21,7 +21,7 @@
 - [x] 4.1 Integration tests for ALLOW, DENY, selectors, ports and scoped mTLS modes
 - [x] 4.2 Kind: ALLOW policy for `echo`, a meshed intruder pod is refused, the client still succeeds
 - [x] 4.3 README policy section and examples; record evidence for every scenario below
-- [x] 4.4 After the final review: bind label lookup to the authenticated service account,
+- [x] 4.4 Close the reviewed risks: bind label lookup to the authenticated service account,
   subscribe to config changes before the first policy check, and require policy ports to be
   at least 1 in the CRD schema
 
