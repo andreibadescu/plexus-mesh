@@ -1,0 +1,123 @@
+# proxy-traffic Specification
+
+## Purpose
+
+What plexus-proxy does with traffic: HTTP/1.1 and HTTP/2 routing, weighted splits, load
+balancing with outlier detection, retries, timeouts, circuit breaking, TCP proxying,
+readiness and metrics.
+
+## Requirements
+
+### Requirement: HTTP routing
+
+The proxy SHALL route HTTP/1.1 and HTTP/2 requests by host, path (exact or
+prefix) and request headers to a cluster, using the first matching route of the
+best matching virtual host.
+
+#### Scenario: Route by path prefix and header
+
+- **WHEN** a route table sends `/api` with header `x-version: v2` to cluster B
+  and every other `/` request to cluster A
+- **THEN** a request to `/api/items` with `x-version: v2` reaches B
+- **AND** a request to `/api/items` without the header reaches A
+
+#### Scenario: Unknown host returns 404
+
+- **WHEN** a request arrives with a Host that matches no virtual host
+- **THEN** the proxy answers 404 without contacting any upstream
+
+#### Scenario: HTTP/2 end to end
+
+- **WHEN** an h2c client sends a request through an HTTP listener to a cluster
+  whose upstream protocol is HTTP/2
+- **THEN** the upstream receives the request over HTTP/2 and the client gets the response
+
+### Requirement: Weighted traffic splitting
+
+The proxy SHALL split requests between weighted clusters in proportion to their
+integer weights.
+
+#### Scenario: 80/20 split
+
+- **WHEN** a route sends weight 80 to v1 and 20 to v2 and 1000 requests are sent
+- **THEN** v1 receives between 72% and 88% of them and v2 receives the rest
+
+### Requirement: Load balancing and outlier detection
+
+The proxy SHALL balance requests across a cluster's endpoints with the configured
+policy and SHALL temporarily eject endpoints that keep failing.
+
+#### Scenario: Round robin spreads requests
+
+- **WHEN** a round-robin cluster has three healthy endpoints and receives 30 requests
+- **THEN** each endpoint receives 10 requests
+
+#### Scenario: Failing endpoint is ejected
+
+- **WHEN** one of two endpoints always answers 503 and outlier detection ejects
+  after 3 consecutive 5xx
+- **THEN** after the ejection, subsequent requests all reach the healthy endpoint
+- **AND** `plexus_outlier_ejections_total` increases
+
+### Requirement: Retries and timeouts
+
+The proxy SHALL retry failed attempts according to the route's retry policy and
+SHALL bound each request by the route timeout.
+
+#### Scenario: Retry recovers from a transient 503
+
+- **WHEN** the upstream answers 503 to the first attempt and 200 to the second,
+  and the route allows 2 retries on `5xx`
+- **THEN** the client receives 200 and `plexus_upstream_retries_total` increases
+
+#### Scenario: Route timeout returns 504
+
+- **WHEN** the route timeout is 200 ms and the upstream takes 2 s to answer
+- **THEN** the client receives 504 within 1 s
+
+#### Scenario: Unreachable upstream returns 502
+
+- **WHEN** a cluster's only endpoint refuses connections and the route has no retries
+- **THEN** the client receives 502
+
+### Requirement: Circuit breaking
+
+The proxy SHALL fail requests fast once a cluster's concurrency limits are reached.
+
+#### Scenario: Requests over max_requests are rejected
+
+- **WHEN** a cluster allows 2 in-flight requests, the upstream is slow and 6
+  requests are sent concurrently
+- **THEN** at most 2 reach the upstream at once, the others get 503 with header
+  `x-plexus-overflow`, and `plexus_upstream_overflow_total` increases
+
+### Requirement: TCP proxying
+
+The proxy SHALL forward raw TCP for TCP listeners and for captured outbound
+destinations that are not mesh services.
+
+#### Scenario: TCP listener forwards bytes both ways
+
+- **WHEN** a TCP listener points at an echo server and a client writes bytes
+- **THEN** the client reads the same bytes back through the proxy
+
+#### Scenario: Unknown captured destination passes through
+
+- **WHEN** a captured outbound connection's original destination is not a known service
+- **THEN** the proxy connects to the original destination and relays the
+  traffic unchanged
+
+### Requirement: Admin and metrics
+
+The proxy SHALL expose readiness, a config dump and Prometheus metrics on a
+localhost admin port, and readiness on a health port.
+
+#### Scenario: Not ready before the first config
+
+- **WHEN** the proxy has started but has not applied any config
+- **THEN** `/healthz/ready` answers 503, and it answers 200 after the first config is applied
+
+#### Scenario: Metrics count requests by cluster and status
+
+- **WHEN** requests succeed and fail through the proxy
+- **THEN** `/stats/prometheus` reports `plexus_requests_total` with cluster and code labels
