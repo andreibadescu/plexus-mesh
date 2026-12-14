@@ -185,6 +185,11 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
             .map(|p| Workload {
                 namespace: p.namespace().unwrap_or_default(),
                 name: p.name_any(),
+                service_account: p.spec.as_ref().map(|s| {
+                    s.service_account_name
+                        .clone()
+                        .unwrap_or_else(|| "default".into())
+                }),
                 labels: p.labels().clone(),
             })
             .collect(),
@@ -336,6 +341,7 @@ mod tests {
         assert_eq!(ep.ports["http"], 9080);
         assert_eq!(mesh.workloads.len(), 1, "only meshed pods are workloads");
         assert_eq!(mesh.workloads[0].labels["app"], "echo");
+        assert_eq!(mesh.workloads[0].service_account.as_deref(), Some("echo"));
         assert_eq!(mesh.access_policies[0].namespace, "demo");
         assert_eq!(
             mesh.access_policies[0].spec.rules[0].from[0]

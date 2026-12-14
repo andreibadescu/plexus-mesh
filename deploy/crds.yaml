@@ -276,7 +276,7 @@ spec:
                       items:
                         format: uint16
                         maximum: 65535.0
-                        minimum: 0.0
+                        minimum: 1.0
                         type: integer
                       type: array
                   type: object

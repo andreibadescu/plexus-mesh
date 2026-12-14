@@ -20,6 +20,13 @@ For the proxy of pod `P` in namespace `N` with labels `L`:
   selector; a policy in the root namespace without a selector; the control plane
   default (`--mtls-mode`).
 
+The pod name and proxy id come from the proxy itself, so they are not trusted on
+their own. The control plane overwrites `Node.service_account` with the
+authenticated account. A workload's labels apply only when the pod runs as that
+account, and a local proxy entry with `serviceAccount` applies only to that
+account. Policy `ports` must be at least 1 (CRD schema minimum). A proxy that is
+not bound to a workload gets the policies with empty selectors only.
+
 The result goes into `InboundPolicy` (`mtls_mode`, `access_policies`). Policies are
 sorted by namespace and name, so versions stay stable.
 
@@ -44,8 +51,10 @@ A denied connection is closed after the handshake and counted in
 `plexus_authz_denied_total{listener}`. A calling proxy sees the reset and answers 502.
 
 Open connections are checked again after every applied config, signalled on a
-`watch` channel that `apply` bumps. A connection that the new policies, or a
-switch to STRICT, no longer admit is closed. Without this, a pooled upstream
+`watch` channel that `apply` bumps. The inbound handler subscribes before it reads
+the config, so a change between the first check and the relay is never missed. A
+connection that the new policies, or a switch to STRICT, no longer admit is closed.
+Without this, a pooled upstream
 connection from a calling proxy would keep access that had been revoked.
 
 Enforcing at L4 keeps policy independent of the application protocol. L7 rules

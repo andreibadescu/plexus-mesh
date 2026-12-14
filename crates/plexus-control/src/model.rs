@@ -150,6 +150,9 @@ pub struct LocalProxy {
     /// Workload labels, used by policy selectors.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// When set, only a proxy authenticated as this service account gets this entry.
+    #[serde(default)]
+    pub service_account: Option<String>,
     #[serde(default)]
     pub listeners: Vec<LocalListener>,
     #[serde(default)]
@@ -212,6 +215,10 @@ pub struct Mesh {
 pub struct Workload {
     pub namespace: String,
     pub name: String,
+    /// The pod's service account; a proxy only gets this pod's labels when its
+    /// token belongs to the same account.
+    #[serde(default)]
+    pub service_account: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
 }

@@ -209,6 +209,7 @@ pub struct AccessRule {
     pub from: Vec<AccessSource>,
     /// Destination ports; empty matches every port.
     #[serde(default)]
+    #[schemars(inner(range(min = 1)))]
     pub ports: Vec<u16>,
 }
 

@@ -18,6 +18,11 @@ policy, then the mesh default.
 - **WHEN** `demo` is STRICT and a workload MtlsPolicy selecting `app: api` is PERMISSIVE
 - **THEN** a plaintext connection to the `api` workload's inbound listener is admitted
 
+#### Scenario: A proxy cannot borrow another workload's labels
+
+- **WHEN** a proxy claims the pod name of a workload that runs as a different service account
+- **THEN** it gets neither that pod's labels nor a local proxy entry bound to another account
+
 #### Scenario: Mode and policy selection follows precedence
 
 - **WHEN** root, namespace and workload MtlsPolicy and AccessPolicy objects exist

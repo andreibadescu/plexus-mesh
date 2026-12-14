@@ -93,6 +93,9 @@ pub async fn handle(
         return;
     };
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    // Subscribe before reading the config, so a change made after this point
+    // always triggers a re-check of the connection.
+    let changes = state.config_changes();
     let snapshot = state.config.load_full();
     let mode = snapshot.inbound.mtls_mode;
     let policies = &snapshot.inbound.access_policies;
@@ -137,7 +140,7 @@ pub async fn handle(
             }
             if let Ok(mut app) = TcpStream::connect(target).await {
                 let peer = Some(peer.as_str()).filter(|p| !p.is_empty());
-                relay(state, &cfg.name, peer, port, &mut tls, &mut app).await;
+                relay(state, &cfg.name, peer, port, changes, &mut tls, &mut app).await;
             }
         }
         Sniffed::Other(_) if mode == MtlsMode::Strict => {
@@ -152,7 +155,7 @@ pub async fn handle(
             if let Ok(mut app) = TcpStream::connect(target).await
                 && app.write_all(&buf).await.is_ok()
             {
-                relay(state, &cfg.name, None, port, &mut stream, &mut app).await;
+                relay(state, &cfg.name, None, port, changes, &mut stream, &mut app).await;
             }
         }
     }
@@ -165,13 +168,13 @@ async fn relay<A, B>(
     listener: &str,
     peer: Option<&str>,
     port: u16,
+    mut changes: tokio::sync::watch::Receiver<u64>,
     a: &mut A,
     b: &mut B,
 ) where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut changes = state.config_changes();
     let revoked = async {
         while changes.changed().await.is_ok() {
             let snapshot = state.config.load();

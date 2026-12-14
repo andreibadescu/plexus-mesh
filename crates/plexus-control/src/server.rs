@@ -173,9 +173,11 @@ impl Discovery for DiscoveryService {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("empty stream"))?;
-        let node: Node = first
+        let mut node: Node = first
             .node
             .ok_or_else(|| Status::invalid_argument("first request must carry the node"))?;
+        // Never trust a proxy's own claim of its service account.
+        node.service_account = workload.service_account.clone();
         if node.namespace != workload.namespace {
             return Err(Status::permission_denied(format!(
                 "token for namespace {} cannot request config for namespace {}",

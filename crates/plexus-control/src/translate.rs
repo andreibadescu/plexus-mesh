@@ -275,18 +275,31 @@ fn virtual_host(
 /// Labels of the workload behind `node`: a local proxy's declared labels, or
 /// the labels of its pod.
 pub fn workload_labels(mesh: &Mesh, node: &pb::Node) -> Labels<String, String> {
-    if let Some(p) = mesh
-        .proxies
-        .iter()
-        .find(|p| p.id == node.id && p.namespace == node.namespace)
-    {
+    if let Some(p) = local_proxy(mesh, node) {
         return p.labels.clone();
     }
+    // The pod name comes from the proxy, so it only counts when the pod runs
+    // as the service account the proxy authenticated with.
     mesh.workloads
         .iter()
-        .find(|w| w.namespace == node.namespace && w.name == node.pod_name)
+        .find(|w| {
+            w.namespace == node.namespace
+                && w.name == node.pod_name
+                && w.service_account.as_deref() == Some(node.service_account.as_str())
+        })
         .map(|w| w.labels.clone())
         .unwrap_or_default()
+}
+
+/// The local proxy entry for `node`, honouring its optional service account.
+fn local_proxy<'a>(mesh: &'a Mesh, node: &pb::Node) -> Option<&'a crate::model::LocalProxy> {
+    mesh.proxies.iter().find(|p| {
+        p.id == node.id
+            && p.namespace == node.namespace
+            && p.service_account
+                .as_deref()
+                .is_none_or(|sa| sa == node.service_account)
+    })
 }
 
 /// The most specific mTLS mode: workload policy, namespace policy, root
@@ -345,7 +358,7 @@ pub fn access_policies_for(
 
 /// The complete config for the proxy described by `node`.
 pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
-    let (node_id, namespace) = (node.id.as_str(), node.namespace.as_str());
+    let namespace = node.namespace.as_str();
     let labels = workload_labels(mesh, node);
     let mut clusters = BTreeMap::new();
     for svc in &mesh.services {
@@ -425,11 +438,7 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
             })),
         });
     }
-    if let Some(local) = mesh
-        .proxies
-        .iter()
-        .find(|p| p.id == node_id && p.namespace == namespace)
-    {
+    if let Some(local) = local_proxy(mesh, node) {
         for l in &local.listeners {
             let kind = if l.protocol.is_http() {
                 pb::listener::Kind::Http(pb::HttpListener {
@@ -543,13 +552,62 @@ proxies:
     listeners: [{ name: echo, port: 15101, protocol: http, servicePort: 8080 }]
 "#;
 
+    /// A node whose pod `<sa>-<n>.<ns>` runs as service account `<sa>`.
     fn node(id: &str, ns: &str) -> pb::Node {
+        let pod = id.split('.').next().unwrap_or_default();
         pb::Node {
             id: id.into(),
             namespace: ns.into(),
-            pod_name: id.split('.').next().unwrap_or_default().into(),
+            pod_name: pod.into(),
+            service_account: pod.split('-').next().unwrap_or_default().into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn claimed_pod_name_needs_the_matching_service_account() {
+        let mut m: Mesh = serde_yaml::from_str(
+            r#"
+accessPolicies:
+  - { name: quarantine, namespace: shop, spec: { selector: { matchLabels: { app: api } } } }
+workloads:
+  - { namespace: shop, name: api-1, serviceAccount: api, labels: { app: api } }
+proxies:
+  - { id: client, namespace: shop, serviceAccount: client, listeners: [{ name: out, port: 15101, protocol: http, servicePort: 8080 }] }
+"#,
+        )
+        .unwrap();
+        m.normalize();
+        let honest = node("api-1.shop", "shop");
+        assert_eq!(
+            proxy_config(&m, &honest)
+                .inbound
+                .unwrap()
+                .access_policies
+                .len(),
+            1
+        );
+        let spoof = pb::Node {
+            service_account: "web".into(),
+            ..honest
+        };
+        assert!(
+            proxy_config(&m, &spoof)
+                .inbound
+                .unwrap()
+                .access_policies
+                .is_empty(),
+            "a proxy may not take another account's pod labels"
+        );
+        let impostor = pb::Node {
+            service_account: "web".into(),
+            ..node("client", "shop")
+        };
+        assert!(
+            proxy_config(&m, &impostor).listeners.is_empty(),
+            "nor its local listeners"
+        );
+        assert_eq!(proxy_config(&m, &node("client", "shop")).listeners.len(), 1);
     }
 
     #[test]
@@ -567,8 +625,8 @@ accessPolicies:
   - { name: a-web, namespace: shop, spec: { selector: { matchLabels: { app: web } } } }
   - { name: other-ns, namespace: demo, spec: {} }
 workloads:
-  - { namespace: shop, name: api-1, labels: { app: api } }
-  - { namespace: shop, name: web-1, labels: { app: web } }
+  - { namespace: shop, name: api-1, serviceAccount: api, labels: { app: api } }
+  - { namespace: shop, name: web-1, serviceAccount: web, labels: { app: web } }
 "#,
         )
         .unwrap();

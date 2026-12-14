@@ -120,6 +120,7 @@ async fn run(a: RunArgs) -> Result<()> {
         pod_name: a.pod_name,
         pod_ip: a.pod_ip,
         labels: Vec::new(),
+        service_account: String::new(),
     };
     plexus_proxy::run(
         ProxyOptions {
