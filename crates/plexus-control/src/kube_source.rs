@@ -14,8 +14,10 @@ use kube::{Api, Client, Resource, ResourceExt};
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, watch};
 
-use crate::crd::{DestinationPolicy, TrafficRoute};
-use crate::model::{AppProtocol, Endpoint, Mesh, MeshSettings, Named, Service, ServicePort};
+use crate::crd::{AccessPolicy, DestinationPolicy, MtlsPolicy, TrafficRoute};
+use crate::model::{
+    AppProtocol, Endpoint, Mesh, MeshSettings, Named, Service, ServicePort, Workload,
+};
 
 /// Name of the sidecar container the injector adds.
 pub const PROXY_CONTAINER: &str = "plexus-proxy";
@@ -52,15 +54,34 @@ pub fn has_sidecar(pod: &Pod) -> bool {
     })
 }
 
+/// A snapshot of the watched Kubernetes objects.
+#[derive(Debug, Default)]
+pub struct Objects {
+    pub services: Vec<Arc<KubeService>>,
+    pub slices: Vec<Arc<EndpointSlice>>,
+    pub pods: Vec<Arc<Pod>>,
+    pub routes: Vec<Arc<TrafficRoute>>,
+    pub policies: Vec<Arc<DestinationPolicy>>,
+    pub access_policies: Vec<Arc<AccessPolicy>>,
+    pub mtls_policies: Vec<Arc<MtlsPolicy>>,
+}
+
+fn named<K: Resource, S>(objects: &[Arc<K>], spec: impl Fn(&K) -> S) -> Vec<Named<S>> {
+    objects
+        .iter()
+        .map(|o| Named {
+            name: o.name_any(),
+            namespace: o
+                .namespace()
+                .unwrap_or_else(crate::model::default_namespace),
+            spec: spec(o),
+        })
+        .collect()
+}
+
 /// Pure translation from Kubernetes objects to the mesh model.
-pub fn build_mesh(
-    settings: &MeshSettings,
-    services: &[Arc<KubeService>],
-    slices: &[Arc<EndpointSlice>],
-    pods: &[Arc<Pod>],
-    routes: &[Arc<TrafficRoute>],
-    policies: &[Arc<DestinationPolicy>],
-) -> Mesh {
+pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
+    let (services, slices, pods) = (&o.services, &o.slices, &o.pods);
     let pods_by_name: BTreeMap<(String, String), &Pod> = pods
         .iter()
         .map(|p| {
@@ -150,35 +171,23 @@ pub fn build_mesh(
             endpoints,
         });
     }
-    let named = |name: String, ns: Option<String>| {
-        (name, ns.unwrap_or_else(crate::model::default_namespace))
-    };
     let mut mesh = Mesh {
         settings: settings.clone(),
         services: out,
-        routes: routes
-            .iter()
-            .map(|r| {
-                let (name, namespace) = named(r.name_any(), r.namespace());
-                Named {
-                    name,
-                    namespace,
-                    spec: r.spec.clone(),
-                }
-            })
-            .collect(),
-        policies: policies
-            .iter()
-            .map(|p| {
-                let (name, namespace) = named(p.name_any(), p.namespace());
-                Named {
-                    name,
-                    namespace,
-                    spec: p.spec.clone(),
-                }
-            })
-            .collect(),
+        routes: named(&o.routes, |r| r.spec.clone()),
+        policies: named(&o.policies, |p| p.spec.clone()),
         proxies: Vec::new(),
+        access_policies: named(&o.access_policies, |p| p.spec.clone()),
+        mtls_policies: named(&o.mtls_policies, |p| p.spec.clone()),
+        workloads: pods
+            .iter()
+            .filter(|p| has_sidecar(p))
+            .map(|p| Workload {
+                namespace: p.namespace().unwrap_or_default(),
+                name: p.name_any(),
+                labels: p.labels().clone(),
+            })
+            .collect(),
     };
     mesh.normalize();
     mesh
@@ -190,6 +199,22 @@ struct Stores {
     pods: Store<Pod>,
     routes: Store<TrafficRoute>,
     policies: Store<DestinationPolicy>,
+    access_policies: Store<AccessPolicy>,
+    mtls_policies: Store<MtlsPolicy>,
+}
+
+impl Stores {
+    fn snapshot(&self) -> Objects {
+        Objects {
+            services: self.services.state(),
+            slices: self.slices.state(),
+            pods: self.pods.state(),
+            routes: self.routes.state(),
+            policies: self.policies.state(),
+            access_policies: self.access_policies.state(),
+            mtls_policies: self.mtls_policies.state(),
+        }
+    }
 }
 
 /// Watch the cluster and publish a new model after each burst of changes.
@@ -208,29 +233,34 @@ pub async fn run(
     let (routes, w) = reflector::store();
     watch_into(Api::<TrafficRoute>::all(client.clone()), w, notify.clone());
     let (policies, w) = reflector::store();
-    watch_into(Api::<DestinationPolicy>::all(client), w, notify.clone());
+    watch_into(
+        Api::<DestinationPolicy>::all(client.clone()),
+        w,
+        notify.clone(),
+    );
+    let (access_policies, w) = reflector::store();
+    watch_into(Api::<AccessPolicy>::all(client.clone()), w, notify.clone());
+    let (mtls_policies, w) = reflector::store();
+    watch_into(Api::<MtlsPolicy>::all(client), w, notify.clone());
     let stores = Stores {
         services,
         slices,
         pods,
         routes,
         policies,
+        access_policies,
+        mtls_policies,
     };
     stores.services.wait_until_ready().await?;
     stores.slices.wait_until_ready().await?;
     stores.pods.wait_until_ready().await?;
     stores.routes.wait_until_ready().await?;
     stores.policies.wait_until_ready().await?;
+    stores.access_policies.wait_until_ready().await?;
+    stores.mtls_policies.wait_until_ready().await?;
     tracing::info!("kubernetes caches synced");
     loop {
-        let mesh = build_mesh(
-            &settings,
-            &stores.services.state(),
-            &stores.slices.state(),
-            &stores.pods.state(),
-            &stores.routes.state(),
-            &stores.policies.state(),
-        );
+        let mesh = build_mesh(&settings, &stores.snapshot());
         tx.send_if_modified(|current| {
             if **current == mesh {
                 false
@@ -241,5 +271,81 @@ pub async fn run(
         });
         notify.notified().await;
         tokio::time::sleep(DEBOUNCE).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj<T: DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
+        Arc::new(serde_json::from_value(v).unwrap())
+    }
+
+    /// Scenario: Pod labels select policies in Kubernetes
+    #[test]
+    fn pods_and_policies_build_the_model() {
+        let pod = |name: &str, meshed: bool| {
+            let mut init = vec![];
+            if meshed {
+                init.push(serde_json::json!({ "name": PROXY_CONTAINER }));
+            }
+            obj::<Pod>(serde_json::json!({
+                "metadata": { "name": name, "namespace": "demo", "labels": { "app": "echo" } },
+                "spec": { "serviceAccountName": "echo", "initContainers": init, "containers": [{ "name": "app" }] }
+            }))
+        };
+        let objects = Objects {
+            services: vec![obj(serde_json::json!({
+                "metadata": { "name": "echo", "namespace": "demo" },
+                "spec": { "clusterIP": "10.96.0.10", "ports": [{ "name": "http", "port": 8080 }] }
+            }))],
+            slices: vec![obj(serde_json::json!({
+                "metadata": { "name": "echo-x", "namespace": "demo", "labels": { "kubernetes.io/service-name": "echo" } },
+                "addressType": "IPv4",
+                "ports": [{ "name": "http", "port": 9080 }],
+                "endpoints": [
+                    { "addresses": ["10.244.0.8"], "conditions": { "ready": true }, "targetRef": { "kind": "Pod", "name": "echo-1" } },
+                    { "addresses": ["10.244.0.9"], "conditions": { "ready": false }, "targetRef": { "kind": "Pod", "name": "plain" } }
+                ]
+            }))],
+            pods: vec![pod("echo-1", true), pod("plain", false)],
+            access_policies: vec![obj(serde_json::json!({
+                "apiVersion": "mesh.plexus.dev/v1alpha1", "kind": "AccessPolicy",
+                "metadata": { "name": "echo", "namespace": "demo" },
+                "spec": { "selector": { "matchLabels": { "app": "echo" } }, "rules": [{ "from": [{ "principals": ["spiffe://cluster.local/ns/demo/sa/client"] }] }] }
+            }))],
+            mtls_policies: vec![obj(serde_json::json!({
+                "apiVersion": "mesh.plexus.dev/v1alpha1", "kind": "MtlsPolicy",
+                "metadata": { "name": "strict", "namespace": "demo" },
+                "spec": { "mode": "STRICT" }
+            }))],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let svc = &mesh.services[0];
+        assert_eq!(svc.ports[0].protocol, AppProtocol::Http);
+        assert_eq!(
+            svc.endpoints.len(),
+            1,
+            "endpoints that are not ready are skipped"
+        );
+        let ep = &svc.endpoints[0];
+        assert!(ep.mesh);
+        assert_eq!(ep.service_account.as_deref(), Some("echo"));
+        assert_eq!(ep.ports["http"], 9080);
+        assert_eq!(mesh.workloads.len(), 1, "only meshed pods are workloads");
+        assert_eq!(mesh.workloads[0].labels["app"], "echo");
+        assert_eq!(mesh.access_policies[0].namespace, "demo");
+        assert_eq!(
+            mesh.access_policies[0].spec.rules[0].from[0]
+                .principals
+                .len(),
+            1
+        );
+        assert_eq!(
+            mesh.mtls_policies[0].spec.mode,
+            crate::model::MtlsMode::Strict
+        );
     }
 }

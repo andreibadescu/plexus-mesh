@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crd::{DestinationPolicySpec, TrafficRouteSpec};
+use crate::crd::{AccessPolicySpec, DestinationPolicySpec, MtlsPolicySpec, TrafficRouteSpec};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MtlsMode {
     #[default]
@@ -24,6 +26,8 @@ pub struct MeshSettings {
     pub mtls_mode: MtlsMode,
     /// Give every proxy iptables capture listeners (Kubernetes sidecars).
     pub capture: bool,
+    /// Namespace whose policies apply mesh-wide.
+    pub root_namespace: String,
 }
 
 impl Default for MeshSettings {
@@ -33,6 +37,7 @@ impl Default for MeshSettings {
             cluster_domain: "cluster.local".into(),
             mtls_mode: MtlsMode::Permissive,
             capture: false,
+            root_namespace: "plexus-system".into(),
         }
     }
 }
@@ -142,6 +147,9 @@ pub struct LocalProxy {
     pub id: String,
     #[serde(default = "default_namespace")]
     pub namespace: String,
+    /// Workload labels, used by policy selectors.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub listeners: Vec<LocalListener>,
     #[serde(default)]
@@ -190,6 +198,22 @@ pub struct Mesh {
     pub policies: Vec<Named<DestinationPolicySpec>>,
     #[serde(default)]
     pub proxies: Vec<LocalProxy>,
+    #[serde(default)]
+    pub access_policies: Vec<Named<AccessPolicySpec>>,
+    #[serde(default)]
+    pub mtls_policies: Vec<Named<MtlsPolicySpec>>,
+    /// Meshed pods and their labels (filled by the Kubernetes source).
+    #[serde(default)]
+    pub workloads: Vec<Workload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workload {
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 impl Mesh {
@@ -224,6 +248,12 @@ impl Mesh {
         self.routes
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.policies
+            .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        self.access_policies
+            .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        self.mtls_policies
+            .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        self.workloads
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     }
 }

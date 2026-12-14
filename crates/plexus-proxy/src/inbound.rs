@@ -93,7 +93,23 @@ pub async fn handle(
         return;
     };
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mode = state.config.load().inbound.mtls_mode;
+    let snapshot = state.config.load_full();
+    let mode = snapshot.inbound.mtls_mode;
+    let policies = &snapshot.inbound.access_policies;
+    let denied = |peer: Option<&str>| match crate::authz::authorize(policies, peer, port) {
+        Ok(()) => false,
+        Err(reason) => {
+            state
+                .metrics
+                .authz_denied
+                .get_or_create(&crate::metrics::ListenerLabels {
+                    listener: cfg.name.clone(),
+                })
+                .inc();
+            tracing::debug!(listener = %cfg.name, peer = peer.unwrap_or(""), port, %reason, "connection refused by policy");
+            true
+        }
+    };
     let sniffed = match sniff(&mut stream).await {
         Ok(s) => s,
         Err(e) => {
@@ -116,8 +132,12 @@ pub async fn handle(
             };
             let peer = peer_identity(tls.get_ref().1).unwrap_or_default();
             count(state, &cfg.name, "true", &peer);
+            if denied(Some(peer.as_str()).filter(|p| !p.is_empty())) {
+                return;
+            }
             if let Ok(mut app) = TcpStream::connect(target).await {
-                let _ = tokio::io::copy_bidirectional(&mut tls, &mut app).await;
+                let peer = Some(peer.as_str()).filter(|p| !p.is_empty());
+                relay(state, &cfg.name, peer, port, &mut tls, &mut app).await;
             }
         }
         Sniffed::Other(_) if mode == MtlsMode::Strict => {
@@ -126,11 +146,60 @@ pub async fn handle(
         }
         Sniffed::Other(buf) => {
             count(state, &cfg.name, "false", "");
+            if denied(None) {
+                return;
+            }
             if let Ok(mut app) = TcpStream::connect(target).await
                 && app.write_all(&buf).await.is_ok()
             {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut app).await;
+                relay(state, &cfg.name, None, port, &mut stream, &mut app).await;
             }
         }
+    }
+}
+
+/// Relay until either side closes, or until a new config no longer admits this
+/// connection (an access policy now refuses it, or plaintext under STRICT).
+async fn relay<A, B>(
+    state: &ProxyState,
+    listener: &str,
+    peer: Option<&str>,
+    port: u16,
+    a: &mut A,
+    b: &mut B,
+) where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut changes = state.config_changes();
+    let revoked = async {
+        while changes.changed().await.is_ok() {
+            let snapshot = state.config.load();
+            let plaintext_refused =
+                peer.is_none() && snapshot.inbound.mtls_mode == MtlsMode::Strict;
+            let refused =
+                crate::authz::authorize(&snapshot.inbound.access_policies, peer, port).err();
+            if plaintext_refused || refused.is_some() {
+                state
+                    .metrics
+                    .authz_denied
+                    .get_or_create(&crate::metrics::ListenerLabels {
+                        listener: listener.to_owned(),
+                    })
+                    .inc();
+                tracing::debug!(
+                    listener,
+                    peer = peer.unwrap_or(""),
+                    port,
+                    "open connection closed after config change"
+                );
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(a, b) => {}
+        () = revoked => {}
     }
 }

@@ -32,6 +32,11 @@ policies exist only a matching ALLOW admits.
 - **THEN** peers match by prefix and SPIFFE namespace, and plaintext peers match
   only rules without identity fields
 
+#### Scenario: Policy changes apply to open connections
+
+- **WHEN** a connection is open and a new policy no longer admits it
+- **THEN** the proxy closes that connection when it applies the new config
+
 #### Scenario: AccessPolicy refuses another meshed identity in kind
 
 - **WHEN** an ALLOW policy admits only `sa/client` to `echo` and a meshed pod with

@@ -43,5 +43,10 @@ or namespaces can match them.
 A denied connection is closed after the handshake and counted in
 `plexus_authz_denied_total{listener}`. A calling proxy sees the reset and answers 502.
 
+Open connections are checked again after every applied config, signalled on a
+`watch` channel that `apply` bumps. A connection that the new policies, or a
+switch to STRICT, no longer admit is closed. Without this, a pooled upstream
+connection from a calling proxy would keep access that had been revoked.
+
 Enforcing at L4 keeps policy independent of the application protocol. L7 rules
 are out of scope.

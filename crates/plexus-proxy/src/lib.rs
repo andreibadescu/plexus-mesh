@@ -1,6 +1,7 @@
 //! plexus-proxy: the plexus-mesh sidecar (the Envoy role).
 
 pub mod admin;
+pub mod authz;
 pub mod cluster;
 pub mod config;
 pub mod control;
@@ -47,6 +48,8 @@ pub struct ProxyState {
     listeners: tokio::sync::Mutex<HashMap<SocketAddr, Running>>,
     /// Client TLS configs by allowed identities; the certificate is read per handshake.
     client_tls: std::sync::Mutex<HashMap<Vec<String>, Arc<rustls::ClientConfig>>>,
+    /// Bumped after every applied config, so open connections can re-check policy.
+    config_changes: tokio::sync::watch::Sender<u64>,
     ready: AtomicBool,
 }
 
@@ -62,6 +65,7 @@ impl ProxyState {
             certs,
             listeners: tokio::sync::Mutex::new(HashMap::new()),
             client_tls: std::sync::Mutex::new(HashMap::new()),
+            config_changes: tokio::sync::watch::channel(0).0,
             ready: AtomicBool::new(false),
         }))
     }
@@ -78,6 +82,11 @@ impl ProxyState {
         let c = plexus_identity::client_config(&self.certs, identities.to_vec())?;
         cache.insert(identities.to_vec(), c.clone());
         Ok(c)
+    }
+
+    /// Notified after every applied config.
+    pub fn config_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.config_changes.subscribe()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -115,6 +124,8 @@ impl ProxyState {
             keep
         });
         self.config.store(Arc::new(cfg));
+        self.config_changes
+            .send_modify(|generation| *generation += 1);
         for (l, socket) in bound {
             let shared = Arc::new(ArcSwap::from_pointee(l.clone()));
             let task = listener::spawn(self.clone(), socket, shared.clone());

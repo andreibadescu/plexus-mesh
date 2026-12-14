@@ -7,7 +7,9 @@ use plexus_api::v1 as pb;
 use plexus_identity::SpiffeId;
 use prost::Message;
 
-use crate::crd::{self, HttpRule, LoadBalancer};
+use std::collections::BTreeMap as Labels;
+
+use crate::crd::{self, AccessAction, HttpRule, LoadBalancer};
 use crate::model::{AppProtocol, Mesh, MtlsMode, Named, Service, ServicePort, parse_duration};
 
 pub const OUTBOUND_CAPTURE_PORT: u32 = 15001;
@@ -270,8 +272,81 @@ fn virtual_host(
     }
 }
 
-/// The complete config for the proxy with `node_id` in `namespace`.
-pub fn proxy_config(mesh: &Mesh, node_id: &str, namespace: &str) -> pb::ProxyConfig {
+/// Labels of the workload behind `node`: a local proxy's declared labels, or
+/// the labels of its pod.
+pub fn workload_labels(mesh: &Mesh, node: &pb::Node) -> Labels<String, String> {
+    if let Some(p) = mesh
+        .proxies
+        .iter()
+        .find(|p| p.id == node.id && p.namespace == node.namespace)
+    {
+        return p.labels.clone();
+    }
+    mesh.workloads
+        .iter()
+        .find(|w| w.namespace == node.namespace && w.name == node.pod_name)
+        .map(|w| w.labels.clone())
+        .unwrap_or_default()
+}
+
+/// The most specific mTLS mode: workload policy, namespace policy, root
+/// namespace policy, then the mesh default.
+pub fn mtls_mode_for(mesh: &Mesh, namespace: &str, labels: &Labels<String, String>) -> MtlsMode {
+    fn in_ns<'a>(
+        mesh: &'a Mesh,
+        ns: &'a str,
+    ) -> impl Iterator<Item = &'a Named<crd::MtlsPolicySpec>> + 'a {
+        mesh.mtls_policies.iter().filter(move |p| p.namespace == ns)
+    }
+    let in_ns = |ns| in_ns(mesh, ns);
+    in_ns(namespace)
+        .find(|p| !p.spec.selector.is_empty() && p.spec.selector.matches(labels))
+        .or_else(|| in_ns(namespace).find(|p| p.spec.selector.is_empty()))
+        .or_else(|| in_ns(&mesh.settings.root_namespace).find(|p| p.spec.selector.is_empty()))
+        .map_or(mesh.settings.mtls_mode, |p| p.spec.mode)
+}
+
+/// Access policies selecting the workload: its namespace's and the root namespace's.
+pub fn access_policies_for(
+    mesh: &Mesh,
+    namespace: &str,
+    labels: &Labels<String, String>,
+) -> Vec<pb::AccessPolicy> {
+    mesh.access_policies
+        .iter()
+        .filter(|p| p.namespace == namespace || p.namespace == mesh.settings.root_namespace)
+        .filter(|p| p.spec.selector.matches(labels))
+        .map(|p| pb::AccessPolicy {
+            name: format!("{}/{}", p.namespace, p.name),
+            action: match p.spec.action {
+                AccessAction::Allow => pb::AccessAction::Allow,
+                AccessAction::Deny => pb::AccessAction::Deny,
+            }
+            .into(),
+            rules: p
+                .spec
+                .rules
+                .iter()
+                .map(|r| pb::AccessRule {
+                    from: r
+                        .from
+                        .iter()
+                        .map(|s| pb::AccessSource {
+                            principals: s.principals.clone(),
+                            namespaces: s.namespaces.clone(),
+                        })
+                        .collect(),
+                    ports: r.ports.iter().map(|p| u32::from(*p)).collect(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The complete config for the proxy described by `node`.
+pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
+    let (node_id, namespace) = (node.id.as_str(), node.namespace.as_str());
+    let labels = workload_labels(mesh, node);
     let mut clusters = BTreeMap::new();
     for svc in &mesh.services {
         let policy = mesh.policy_for(svc);
@@ -410,12 +485,13 @@ pub fn proxy_config(mesh: &Mesh, node_id: &str, namespace: &str) -> pb::ProxyCon
             })
             .collect(),
         inbound: Some(pb::InboundPolicy {
-            mtls_mode: match mesh.settings.mtls_mode {
+            mtls_mode: match mtls_mode_for(mesh, namespace, &labels) {
                 MtlsMode::Strict => pb::MtlsMode::Strict,
                 MtlsMode::Permissive => pb::MtlsMode::Permissive,
             }
             .into(),
             trust_domain: mesh.settings.trust_domain.clone(),
+            access_policies: access_policies_for(mesh, namespace, &labels),
         }),
     }
 }
@@ -467,6 +543,84 @@ proxies:
     listeners: [{ name: echo, port: 15101, protocol: http, servicePort: 8080 }]
 "#;
 
+    fn node(id: &str, ns: &str) -> pb::Node {
+        pb::Node {
+            id: id.into(),
+            namespace: ns.into(),
+            pod_name: id.split('.').next().unwrap_or_default().into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mtls_mode_and_access_policy_precedence() {
+        let mut m: Mesh = serde_yaml::from_str(
+            r#"
+settings: { mtlsMode: PERMISSIVE }
+mtlsPolicies:
+  - { name: mesh, namespace: plexus-system, spec: { mode: STRICT } }
+  - { name: ns, namespace: shop, spec: { mode: PERMISSIVE } }
+  - { name: api, namespace: shop, spec: { selector: { matchLabels: { app: api } }, mode: STRICT } }
+accessPolicies:
+  - { name: root, namespace: plexus-system, spec: { action: DENY, rules: [{ from: [{ namespaces: [evil] }] }] } }
+  - { name: z-api, namespace: shop, spec: { selector: { matchLabels: { app: api } }, rules: [{ ports: [8080] }] } }
+  - { name: a-web, namespace: shop, spec: { selector: { matchLabels: { app: web } } } }
+  - { name: other-ns, namespace: demo, spec: {} }
+workloads:
+  - { namespace: shop, name: api-1, labels: { app: api } }
+  - { namespace: shop, name: web-1, labels: { app: web } }
+"#,
+        )
+        .unwrap();
+        m.normalize();
+        let inbound = |pod: &str, ns: &str| {
+            proxy_config(&m, &node(&format!("{pod}.{ns}"), ns))
+                .inbound
+                .unwrap()
+        };
+        let api = inbound("api-1", "shop");
+        assert_eq!(
+            api.mtls_mode(),
+            pb::MtlsMode::Strict,
+            "workload policy wins"
+        );
+        let names: Vec<&str> = api
+            .access_policies
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["plexus-system/root", "shop/z-api"]);
+        assert_eq!(api.access_policies[0].action(), pb::AccessAction::Deny);
+        assert_eq!(api.access_policies[1].rules[0].ports, [8080]);
+        let web = inbound("web-1", "shop");
+        assert_eq!(
+            web.mtls_mode(),
+            pb::MtlsMode::Permissive,
+            "namespace policy wins over root"
+        );
+        let names: Vec<&str> = web
+            .access_policies
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["plexus-system/root", "shop/a-web"]);
+        let other = inbound("x-1", "billing");
+        assert_eq!(
+            other.mtls_mode(),
+            pb::MtlsMode::Strict,
+            "root namespace policy wins over the default"
+        );
+        m.mtls_policies.clear();
+        let default = proxy_config(&m, &node("x-1.billing", "billing"))
+            .inbound
+            .unwrap();
+        assert_eq!(
+            default.mtls_mode(),
+            pb::MtlsMode::Permissive,
+            "mesh default"
+        );
+    }
+
     fn mesh() -> Mesh {
         let mut m: Mesh = serde_yaml::from_str(MESH).unwrap();
         m.normalize();
@@ -475,7 +629,7 @@ proxies:
 
     #[test]
     fn clusters_subsets_and_identities() {
-        let cfg = proxy_config(&mesh(), "client", "demo");
+        let cfg = proxy_config(&mesh(), &node("client", "demo"));
         let names: Vec<&str> = cfg.clusters.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
@@ -503,7 +657,7 @@ proxies:
 
     #[test]
     fn routes_follow_traffic_route_and_skip_invalid_rules() {
-        let cfg = proxy_config(&mesh(), "client", "demo");
+        let cfg = proxy_config(&mesh(), &node("client", "demo"));
         assert_eq!(cfg.route_tables.len(), 1);
         let vh = &cfg.route_tables[0].virtual_hosts[0];
         assert!(vh.domains.contains(&"echo.demo:8080".to_string()));
@@ -522,7 +676,7 @@ proxies:
     #[test]
     fn listeners_and_outbound_services() {
         let mut m = mesh();
-        let local = proxy_config(&m, "client", "demo");
+        let local = proxy_config(&m, &node("client", "demo"));
         assert_eq!(local.listeners.len(), 1);
         assert_eq!(local.outbound_services.len(), 2);
         // Only the endpoint with a sidecar is a mesh endpoint.
@@ -535,21 +689,22 @@ proxies:
         );
         assert_eq!(local.inbound.unwrap().mtls_mode(), pb::MtlsMode::Strict);
         m.settings.capture = true;
-        let sidecar = proxy_config(&m, "web-1.demo", "demo");
+        let sidecar = proxy_config(&m, &node("web-1.demo", "demo"));
         let ports: Vec<u32> = sidecar.listeners.iter().map(|l| l.port).collect();
         assert_eq!(ports, [15001, 15006]);
         // Every proxy gets the same bytes for the same model.
         assert_eq!(
             version(&sidecar),
-            version(&proxy_config(&m, "web-1.demo", "demo"))
+            version(&proxy_config(&m, &node("web-1.demo", "demo")))
         );
     }
 
     #[test]
     fn proxy_accepts_generated_config() {
         let mut m = mesh();
-        plexus_proxy::config::Config::try_from(proxy_config(&m, "client", "demo")).unwrap();
+        plexus_proxy::config::Config::try_from(proxy_config(&m, &node("client", "demo"))).unwrap();
         m.settings.capture = true;
-        plexus_proxy::config::Config::try_from(proxy_config(&m, "web-1.demo", "demo")).unwrap();
+        plexus_proxy::config::Config::try_from(proxy_config(&m, &node("web-1.demo", "demo")))
+            .unwrap();
     }
 }

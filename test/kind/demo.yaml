@@ -99,6 +99,42 @@ spec:
         - { host: echo, subset: v1, weight: 80 }
         - { host: echo, subset: v2, weight: 20 }
 ---
+# Only sa/client may call echo.
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: echo-callers, namespace: demo }
+spec:
+  selector: { matchLabels: { app: echo } }
+  rules:
+    - from: [{ principals: ["spiffe://cluster.local/ns/demo/sa/client"] }]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: intruder, namespace: demo }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: intruder, namespace: demo }
+spec:
+  selector: { matchLabels: { app: intruder } }
+  template:
+    metadata: { labels: { app: intruder } }
+    spec:
+      serviceAccountName: intruder
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: plexus-echo:dev
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          args: [serve, --addr, "0.0.0.0:8080", --name, intruder]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: { name: client, namespace: demo }

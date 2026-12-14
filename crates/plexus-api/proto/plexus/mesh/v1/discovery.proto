@@ -111,6 +111,36 @@ enum MtlsMode {
 message InboundPolicy {
   MtlsMode mtls_mode = 1;
   string trust_domain = 2;
+  // Policies selecting this workload, sorted by name.
+  repeated AccessPolicy access_policies = 3;
+}
+
+enum AccessAction {
+  ACCESS_ACTION_UNSPECIFIED = 0;
+  ACCESS_ACTION_ALLOW = 1;
+  ACCESS_ACTION_DENY = 2;
+}
+
+message AccessPolicy {
+  // "<namespace>/<name>".
+  string name = 1;
+  AccessAction action = 2;
+  // Any rule may match; none means the policy matches nothing.
+  repeated AccessRule rules = 3;
+}
+
+message AccessRule {
+  // Any source may match; empty matches every peer.
+  repeated AccessSource from = 1;
+  // Empty matches every destination port.
+  repeated uint32 ports = 2;
+}
+
+message AccessSource {
+  // SPIFFE IDs; a trailing "*" matches by prefix. Empty matches any.
+  repeated string principals = 1;
+  // Peer SPIFFE namespaces. Empty matches any.
+  repeated string namespaces = 2;
 }
 
 message RouteTable {

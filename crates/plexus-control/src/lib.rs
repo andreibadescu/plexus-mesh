@@ -155,6 +155,7 @@ pub async fn run_kubernetes(
         cluster_domain: opts.cluster_domain.clone(),
         mtls_mode: opts.mtls_mode,
         capture: true,
+        root_namespace: opts.namespace.clone(),
     };
     let (tx, rx) = watch::channel(Arc::new(model::Mesh {
         settings: settings.clone(),

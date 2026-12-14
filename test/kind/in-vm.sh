@@ -68,7 +68,7 @@ until kubectl apply -f demo.yaml; do
     i=$((i + 1)); [ "${i}" -lt 10 ] || exit 1
     sleep 3
 done
-kubectl -n demo rollout status deploy/echo-v1 deploy/echo-v2 deploy/client --timeout=240s
+kubectl -n demo rollout status deploy/echo-v1 deploy/echo-v2 deploy/client deploy/intruder --timeout=240s
 kubectl -n outside rollout status deploy/outsider --timeout=120s
 kubectl -n demo wait --for=condition=Ready pod/optout --timeout=120s
 kubectl get pods -A -o wide
@@ -176,6 +176,16 @@ iptables_twice() {
     [ "${bad}" -eq 0 ]
 }
 
+intruder_refused() {
+    refused=$(tally demo intruder http://echo.demo:8080/ --count 5)
+    echo "${refused}" | sed 's/^/  intruder: /'
+    allowed=$(tally demo client http://echo.demo:8080/ --count 5)
+    echo "${allowed}" | sed 's/^/  client: /'
+    ok_intruder=$(echo "${refused}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
+    ok_client=$(echo "${allowed}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
+    [ "${ok_intruder}" -eq 0 ] && [ "${ok_client}" -eq 5 ]
+}
+
 passthrough() {
     ip=$(kubectl -n outside get pod -l app=outsider -o jsonpath='{.items[0].status.podIP}')
     out=$(tally demo client "http://${ip}:8080/" --count 3)
@@ -192,6 +202,7 @@ check 'Non-mesh pod is rejected in STRICT mode' outsider_rejected
 check 'Unknown captured destination passes through' passthrough
 check 'Meshed client reaches a meshed pod by IP over mTLS' pod_ip_mtls
 check 'Running init-iptables twice adds each jump once' iptables_twice
+check 'AccessPolicy refuses another meshed identity in kind' intruder_refused
 
 echo "passed=${passed} failed=${failed}"
 if [ "${failed}" -ne 0 ]; then

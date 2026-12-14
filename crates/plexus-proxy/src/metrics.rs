@@ -33,6 +33,11 @@ pub struct TcpLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ListenerLabels {
+    pub listener: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct VersionLabels {
     pub version: String,
 }
@@ -48,6 +53,7 @@ pub struct Metrics {
     pub overflow: Family<OverflowLabels, Counter>,
     pub ejections: Family<ClusterLabels, Counter>,
     pub tcp_connections: Family<TcpLabels, Counter>,
+    pub authz_denied: Family<ListenerLabels, Counter>,
     pub config_version: Family<VersionLabels, Gauge>,
     pub config_nacks: Counter,
     pub cert_expiry: Gauge,
@@ -66,6 +72,7 @@ impl Default for Metrics {
         let overflow = Family::<OverflowLabels, Counter>::default();
         let ejections = Family::<ClusterLabels, Counter>::default();
         let tcp_connections = Family::<TcpLabels, Counter>::default();
+        let authz_denied = Family::<ListenerLabels, Counter>::default();
         let config_version = Family::<VersionLabels, Gauge>::default();
         let config_nacks = Counter::default();
         let cert_expiry = Gauge::default();
@@ -100,6 +107,11 @@ impl Default for Metrics {
             tcp_connections.clone(),
         );
         registry.register(
+            "plexus_authz_denied",
+            "Inbound connections refused by access policies",
+            authz_denied.clone(),
+        );
+        registry.register(
             "plexus_config_version_info",
             "Applied config version",
             config_version.clone(),
@@ -122,6 +134,7 @@ impl Default for Metrics {
             overflow,
             ejections,
             tcp_connections,
+            authz_denied,
             config_version,
             config_nacks,
             cert_expiry,

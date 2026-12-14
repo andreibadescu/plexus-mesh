@@ -251,7 +251,7 @@ async fn serve_stream(
         if dirty {
             dirty = false;
             let model = mesh.borrow_and_update().clone();
-            let cfg = translate::proxy_config(&model, &node.id, &node.namespace);
+            let cfg = translate::proxy_config(&model, node);
             let version = translate::version(&cfg);
             if version != current && version != rejected {
                 nonce += 1;

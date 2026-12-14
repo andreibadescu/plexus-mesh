@@ -17,6 +17,9 @@ Label a namespace and its pods get a sidecar that gives them:
 - **mTLS with SPIFFE identities** (`spiffe://cluster.local/ns/<ns>/sa/<sa>`).
   Short-lived certificates from the built-in CA rotate at half life, and each
   client checks the server's identity. The mode is STRICT or PERMISSIVE.
+- **Access policies**: allow or deny callers by SPIFFE identity, namespace and port
+  (`AccessPolicy`). mTLS modes can be set per namespace or per workload
+  (`MtlsPolicy`). Revoked access also closes open connections.
 - **HTTP/1.1 and HTTP/2 routing** by host, path and headers, with weighted traffic
   splitting between versions.
 - **Resilience**: retries, per-try and route timeouts, circuit breaking
@@ -110,6 +113,35 @@ spec:
       retries: { attempts: 2, perTryTimeout: 500ms, retryOn: "5xx,connect-failure" }
 ```
 
+### Policies
+
+`AccessPolicy` works like Istio's AuthorizationPolicy at L4, and `MtlsPolicy` like
+PeerAuthentication. A matching `DENY` wins. When any `ALLOW` policy selects a
+workload, only matching connections are admitted. Policies in `plexus-system`
+apply mesh-wide.
+
+```yaml
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: echo-callers, namespace: demo }
+spec:
+  selector: { matchLabels: { app: echo } }
+  rules:
+    - from: [{ principals: ["spiffe://cluster.local/ns/demo/sa/client"] }]
+    - from: [{ namespaces: [monitoring] }]
+      ports: [9090]
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: MtlsPolicy
+metadata: { name: strict, namespace: demo }
+spec:
+  mode: STRICT          # add a selector to target workloads instead of the namespace
+```
+
+The mTLS mode comes from the most specific policy: workload, then namespace, then
+`plexus-system`, then `PLEXUS_MTLS_MODE`. Plaintext connections have no identity,
+so only rules without `principals` or `namespaces` can admit them.
+
 ### Ports
 
 | Port | Where | Purpose |
@@ -192,8 +224,10 @@ independent review, then `./flow NAME ready SHA`.
 
 | Milestone | What it adds |
 | --- | --- |
-| MVP | Proxy, control plane, CA, injection, kind end-to-end test |
-| Policy | Per-namespace mTLS, authorization policies, JWT |
+| MVP (done) | Proxy, control plane, CA, injection, kind end-to-end test |
+| Hardening (done) | Pod-IP mTLS, NACK retry, repeatable capture, localhost proxy list |
+| Policy (done) | `AccessPolicy` and `MtlsPolicy` with per-namespace and per-workload scope |
+| L7 policy | Path, method and header conditions, JWT authentication |
 | Gateways | Ingress and egress gateways |
 | Efficiency | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
 | Ambient | Node-level L4 proxy integrated with the plexus CNI |

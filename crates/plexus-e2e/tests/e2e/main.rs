@@ -4,6 +4,7 @@
 // Test helpers panic on setup failures by design.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod access_policy;
 mod common;
 mod config_distribution;
 mod proxy_traffic;

@@ -217,3 +217,131 @@ spec:
         type: object
     served: true
     storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: accesspolicies.mesh.plexus.dev
+spec:
+  group: mesh.plexus.dev
+  names:
+    kind: AccessPolicy
+    plural: accesspolicies
+    shortNames:
+    - ap
+    singular: accesspolicy
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for AccessPolicySpec via `CustomResource`
+        properties:
+          spec:
+            description: Who may connect to the selected workloads (the Istio AuthorizationPolicy role, L4).
+            properties:
+              action:
+                default: ALLOW
+                enum:
+                - ALLOW
+                - DENY
+                type: string
+              rules:
+                default: []
+                description: Any rule may match. An ALLOW policy without rules admits nothing.
+                items:
+                  properties:
+                    from:
+                      default: []
+                      description: Any source may match; empty matches every peer.
+                      items:
+                        properties:
+                          namespaces:
+                            default: []
+                            description: Peer namespaces, from the SPIFFE ID.
+                            items:
+                              type: string
+                            type: array
+                          principals:
+                            default: []
+                            description: SPIFFE IDs; a trailing `*` matches by prefix.
+                            items:
+                              type: string
+                            type: array
+                        type: object
+                      type: array
+                    ports:
+                      default: []
+                      description: Destination ports; empty matches every port.
+                      items:
+                        format: uint16
+                        maximum: 65535.0
+                        minimum: 0.0
+                        type: integer
+                      type: array
+                  type: object
+                type: array
+              selector:
+                default: {}
+                description: |-
+                  Workloads a policy applies to: pods in the policy's namespace (or every
+                  namespace, for the root namespace) with all of these labels. Empty selects all.
+                properties:
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                type: object
+            type: object
+        required:
+        - spec
+        title: AccessPolicy
+        type: object
+    served: true
+    storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: mtlspolicies.mesh.plexus.dev
+spec:
+  group: mesh.plexus.dev
+  names:
+    kind: MtlsPolicy
+    plural: mtlspolicies
+    shortNames:
+    - mp
+    singular: mtlspolicy
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for MtlsPolicySpec via `CustomResource`
+        properties:
+          spec:
+            description: mTLS mode for a namespace or selected workloads (the Istio PeerAuthentication role).
+            properties:
+              mode:
+                enum:
+                - PERMISSIVE
+                - STRICT
+                type: string
+              selector:
+                default: {}
+                description: Empty applies to the whole namespace.
+                properties:
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                type: object
+            required:
+            - mode
+            type: object
+        required:
+        - spec
+        title: MtlsPolicy
+        type: object
+    served: true
+    storage: true

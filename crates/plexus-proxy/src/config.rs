@@ -63,6 +63,26 @@ pub enum MtlsMode {
 pub struct InboundCfg {
     pub mtls_mode: MtlsMode,
     pub trust_domain: String,
+    pub access_policies: Vec<AccessPolicyCfg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccessPolicyCfg {
+    pub name: String,
+    pub deny: bool,
+    pub rules: Vec<AccessRuleCfg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct AccessRuleCfg {
+    pub from: Vec<AccessSourceCfg>,
+    pub ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct AccessSourceCfg {
+    pub principals: Vec<String>,
+    pub namespaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -297,14 +317,22 @@ impl TryFrom<pb::ProxyConfig> for Config {
             mesh_endpoints.insert(addr, e.identities);
         }
 
-        let inbound = pc.inbound.map_or_else(InboundCfg::default, |i| InboundCfg {
-            mtls_mode: if i.mtls_mode() == pb::MtlsMode::Strict {
-                MtlsMode::Strict
-            } else {
-                MtlsMode::Permissive
+        let inbound = match pc.inbound {
+            None => InboundCfg::default(),
+            Some(i) => InboundCfg {
+                mtls_mode: if i.mtls_mode() == pb::MtlsMode::Strict {
+                    MtlsMode::Strict
+                } else {
+                    MtlsMode::Permissive
+                },
+                access_policies: i
+                    .access_policies
+                    .into_iter()
+                    .map(convert_access_policy)
+                    .collect::<Result<_, _>>()?,
+                trust_domain: i.trust_domain,
             },
-            trust_domain: i.trust_domain,
-        });
+        };
 
         Ok(Self {
             listeners,
@@ -315,6 +343,42 @@ impl TryFrom<pb::ProxyConfig> for Config {
             inbound,
         })
     }
+}
+
+fn convert_access_policy(p: pb::AccessPolicy) -> Result<AccessPolicyCfg, ConfigError> {
+    let deny = match p.action() {
+        pb::AccessAction::Allow => false,
+        pb::AccessAction::Deny => true,
+        pb::AccessAction::Unspecified => {
+            return err(format!("access policy {}: no action", p.name));
+        }
+    };
+    let rules = p
+        .rules
+        .into_iter()
+        .map(|r| {
+            Ok(AccessRuleCfg {
+                ports: r
+                    .ports
+                    .iter()
+                    .map(|&n| port(&format!("access policy {}", p.name), n))
+                    .collect::<Result<_, _>>()?,
+                from: r
+                    .from
+                    .into_iter()
+                    .map(|s| AccessSourceCfg {
+                        principals: s.principals,
+                        namespaces: s.namespaces,
+                    })
+                    .collect(),
+            })
+        })
+        .collect::<Result<_, ConfigError>>()?;
+    Ok(AccessPolicyCfg {
+        name: p.name,
+        deny,
+        rules,
+    })
 }
 
 fn convert_cluster(c: pb::Cluster) -> Result<ClusterCfg, ConfigError> {
