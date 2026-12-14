@@ -66,3 +66,22 @@ proxy, except traffic from the proxy itself, loopback and excluded ports.
 - **WHEN** rules are generated with excluded inbound port 8081
 - **THEN** they redirect inbound TCP to 15006 except ports 8081 and 15000 to
   15021, and redirect outbound TCP to 15001 except uid 1337 and 127.0.0.1
+
+### Requirement: Repeatable capture setup
+
+`init-iptables` SHALL be safe to run more than once in the same network namespace.
+
+#### Scenario: Running init-iptables twice adds each jump once
+
+- **WHEN** `init-iptables` runs twice in one network namespace
+- **THEN** the nat table has exactly one jump to PLEXUS_INBOUND in PREROUTING and
+  one jump to PLEXUS_OUTPUT in OUTPUT, and each PLEXUS chain holds one copy of its rules
+
+### Requirement: Probe fidelity
+
+Rewritten probes SHALL keep the original probe's host and HTTP headers.
+
+#### Scenario: Probe host and headers reach the application
+
+- **WHEN** an `httpGet` probe sets `host` and `httpHeaders` and the pod is injected
+- **THEN** the proxy sends that host and those headers to the application when kubelet probes
