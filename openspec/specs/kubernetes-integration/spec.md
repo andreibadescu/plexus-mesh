@@ -85,3 +85,14 @@ Rewritten probes SHALL keep the original probe's host and HTTP headers.
 
 - **WHEN** an `httpGet` probe sets `host` and `httpHeaders` and the pod is injected
 - **THEN** the proxy sends that host and those headers to the application when kubelet probes
+
+### Requirement: Policy resources in Kubernetes
+
+The control plane SHALL watch AccessPolicy and MtlsPolicy resources and the labels
+of meshed pods, and push updated policies to affected proxies.
+
+#### Scenario: Pod labels select policies in Kubernetes
+
+- **WHEN** the control plane builds the model from pods, AccessPolicy and MtlsPolicy objects
+- **THEN** meshed pods appear as workloads with their labels, and the policies keep
+  their namespaces and specs
