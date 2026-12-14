@@ -28,6 +28,8 @@ use crate::auth::{Authenticator, authenticate};
 use crate::model::Mesh;
 use crate::translate;
 
+const MAX_PENDING_NONCES: usize = 16;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProxyStatus {
     pub id: String,
@@ -238,7 +240,8 @@ async fn serve_stream(
     // The version the proxy runs or was last sent, and one it rejected.
     let mut current = proxy_version;
     let mut rejected = String::new();
-    let mut pending: BTreeMap<String, String> = BTreeMap::new();
+    // Nonce -> version sent; bounded in case a proxy stops answering.
+    let mut pending: BTreeMap<u64, String> = BTreeMap::new();
     let mut nonce = 0u64;
     let mut dirty = true;
     loop {
@@ -249,11 +252,13 @@ async fn serve_stream(
             let version = translate::version(&cfg);
             if version != current && version != rejected {
                 nonce += 1;
-                let n = nonce.to_string();
-                pending.insert(n.clone(), version.clone());
+                pending.insert(nonce, version.clone());
+                while pending.len() > MAX_PENDING_NONCES {
+                    pending.pop_first();
+                }
                 let resp = DiscoveryResponse {
                     version_info: version.clone(),
-                    nonce: n,
+                    nonce: nonce.to_string(),
                     config: Some(cfg),
                 };
                 if tx.send(Ok(resp)).await.is_err() {
@@ -273,7 +278,12 @@ async fn serve_stream(
             }
             msg = inbound.message() => {
                 let Ok(Some(req)) = msg else { return };
-                let version = pending.remove(&req.response_nonce).unwrap_or_default();
+                let version = req
+                    .response_nonce
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|n| pending.remove(&n))
+                    .unwrap_or_default();
                 if req.error_detail.is_empty() {
                     state.update(stream_id, |p| p.acked_version = req.version_info.clone());
                 } else {

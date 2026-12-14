@@ -240,3 +240,18 @@ PERMISSIVE, and the connection is closed when it is STRICT.
   outage but cannot renew certificates. A 24 h TTL gives a wide window.
 - **iptables backend**: the init image uses the Debian `iptables` (nft backend).
   Nodes need nf_tables, the default on current kernels.
+
+## Follow-ups from the advisory review
+
+These were found non-blocking and left for later changes:
+
+- Captured traffic to pod IPs (headless Services, StatefulSet DNS) passes through
+  as plaintext, because outbound services are keyed by VIP. In STRICT mode such
+  calls to meshed pods fail.
+- A NACKed version is not resent on the same stream, even after its cause clears.
+  It is sent again after the next model change or a reconnect.
+- `init-iptables` appends its jump rules, so re-running it in the same network
+  namespace duplicates them. That is harmless, but untidy.
+- Control plane `:15014` (`/debug/proxies`, `/metrics`) and the proxy health
+  port's `/app-health/...` are unauthenticated inside the cluster.
+- Rewritten `httpGet` probes keep the port and path but drop custom host and headers.

@@ -47,7 +47,8 @@ pub async fn sniff(stream: &mut TcpStream) -> std::io::Result<Sniffed> {
         }
         let mut rd = &chunk[..n];
         while !rd.is_empty() {
-            if acceptor.read_tls(&mut rd)? == 0 {
+            // Not parseable as TLS records: relay it as other traffic.
+            if !matches!(acceptor.read_tls(&mut rd), Ok(n) if n > 0) {
                 return Ok(Sniffed::Other(buf));
             }
         }

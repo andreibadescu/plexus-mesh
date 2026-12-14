@@ -31,6 +31,8 @@ pub const PROXY_UID: i64 = 1337;
 const TOKEN_VOLUME: &str = "plexus-token";
 const TOKEN_DIR: &str = "/var/run/secrets/plexus";
 const HEALTH_PORT: i32 = 15021;
+/// Largest AdmissionReview body accepted (the API server's request limit is 3 MiB).
+const MAX_REVIEW_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct InjectConfig {
@@ -338,8 +340,13 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, cfg: A
             let svc = service_fn(move |req: hyper::Request<Incoming>| {
                 let cfg = cfg.clone();
                 async move {
-                    let body = req
-                        .into_body()
+                    if req.uri().path() != "/inject" {
+                        let mut r =
+                            hyper::Response::new(Full::new(Bytes::from_static(b"not found\n")));
+                        *r.status_mut() = hyper::StatusCode::NOT_FOUND;
+                        return Ok::<_, Infallible>(r);
+                    }
+                    let body = http_body_util::Limited::new(req.into_body(), MAX_REVIEW_BYTES)
                         .collect()
                         .await
                         .map(|b| b.to_bytes())

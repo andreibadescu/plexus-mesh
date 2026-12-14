@@ -31,8 +31,7 @@ kind load image-archive images.tar --name plexus
 kubectl apply -f crds.yaml
 kubectl wait --for condition=established --timeout=60s \
     crd/trafficroutes.mesh.plexus.dev crd/destinationpolicies.mesh.plexus.dev
-kubectl apply -f plexus-control.yaml
-kubectl -n plexus-system set env deploy/plexus-control PLEXUS_MTLS_MODE=strict
+sed 's/value: permissive/value: strict/' plexus-control.yaml | kubectl apply -f -
 kubectl -n plexus-system rollout status deploy/plexus-control --timeout=180s
 i=0
 while :; do
@@ -43,7 +42,20 @@ while :; do
     sleep 1
 done
 
-kubectl apply -f demo.yaml
+# The webhook fails closed, so wait until its Service routes to a ready pod.
+i=0
+while :; do
+    ready=$(kubectl -n plexus-system get endpointslices -l kubernetes.io/service-name=plexus-control \
+        -o jsonpath='{.items[*].endpoints[?(@.conditions.ready==true)].addresses[0]}')
+    [ -z "${ready}" ] || break
+    i=$((i + 1)); [ "${i}" -lt 60 ] || { echo 'webhook endpoint never ready' >&2; exit 1; }
+    sleep 1
+done
+i=0
+until kubectl apply -f demo.yaml; do
+    i=$((i + 1)); [ "${i}" -lt 10 ] || exit 1
+    sleep 3
+done
 kubectl -n demo rollout status deploy/echo-v1 deploy/echo-v2 deploy/client --timeout=240s
 kubectl -n outside rollout status deploy/outsider --timeout=120s
 kubectl -n demo wait --for=condition=Ready pod/optout --timeout=120s
