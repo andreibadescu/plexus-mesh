@@ -109,15 +109,35 @@ fn source_matches(
     principal && ns && request_principal
 }
 
-fn request_matches(r: &AccessRuleCfg, req: &RequestAttrs<'_>) -> bool {
+/// Applications read a header sent on several lines, or as a comma-separated
+/// list, in different ways: the first line, the last, the combined value or the
+/// elements. An ALLOW condition matches only the combined value (the lines
+/// joined with `, `, RFC 9110 section 5.3), so a single line behaves as written
+/// and extra lines never help. A DENY condition also matches any line and any
+/// trimmed comma-separated element, so no reading slips past it.
+fn header_matches(values: &[String], headers: &HeaderMap, name: &str, deny: bool) -> bool {
+    let lines: Vec<_> = headers
+        .get_all(name)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
+        .collect();
+    if lines.is_empty() {
+        return false;
+    }
+    if any_match(values, &lines.join(", ")) {
+        return true;
+    }
+    deny && lines
+        .iter()
+        .any(|l| any_match(values, l) || l.split(',').any(|e| any_match(values, e.trim())))
+}
+
+fn request_matches(r: &AccessRuleCfg, deny: bool, req: &RequestAttrs<'_>) -> bool {
     (r.methods.is_empty() || r.methods.iter().any(|m| m.eq_ignore_ascii_case(req.method)))
         && (r.paths.is_empty() || any_match(&r.paths, req.path))
-        && r.headers.iter().all(|h| {
-            req.headers
-                .get_all(h.name.as_str())
-                .iter()
-                .any(|v| any_match(&h.values, &String::from_utf8_lossy(v.as_bytes())))
-        })
+        && r.headers
+            .iter()
+            .all(|h| header_matches(&h.values, req.headers, &h.name, deny))
 }
 
 /// Without request details, a rule with request fields fails closed: an ALLOW
@@ -138,7 +158,7 @@ fn rule_matches(
             || r.from
                 .iter()
                 .any(|s| source_matches(s, peer, namespace, req)))
-        && req.is_none_or(|q| request_matches(r, q))
+        && req.is_none_or(|q| request_matches(r, deny, q))
 }
 
 /// Decide whether a connection or request from `peer` (a SPIFFE ID, or `None`
@@ -258,8 +278,8 @@ mod tests {
         c.insert("x-tenant", "c".parse().unwrap());
         c.append("x-tenant", "a".parse().unwrap());
         assert!(
-            authorize(&allow, None, 80, Some(&get("/public/a", &c, None))).is_ok(),
-            "any value of a repeated header may match"
+            authorize(&allow, None, 80, Some(&get("/public/a", &c, None))).is_err(),
+            "a repeated header matches by its combined value"
         );
         assert!(
             authorize(
@@ -288,6 +308,61 @@ mod tests {
             .is_err()
         );
         assert!(authorize(&by_principal, None, 80, Some(&get("/", &empty, None))).is_err());
+    }
+
+    /// Scenario: Repeated header lines cannot satisfy ALLOW or evade DENY
+    #[test]
+    fn repeated_header_lines_cannot_satisfy_allow_or_evade_deny() {
+        let condition = |name: &str, value: &str| AccessRuleCfg {
+            headers: vec![crate::config::HeaderConditionCfg {
+                name: name.into(),
+                values: strings(&[value]),
+            }],
+            ..Default::default()
+        };
+        let headers = |name: &str, lines: &[&str]| {
+            let mut h = HeaderMap::new();
+            for l in lines {
+                h.append(
+                    http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    l.parse().unwrap(),
+                );
+            }
+            h
+        };
+        let check = |policies: &[AccessPolicyCfg], h: &HeaderMap| {
+            authorize(policies, None, 80, Some(&get("/", h, None))).is_ok()
+        };
+
+        let allow = [policy(false, vec![condition("x-tenant", "a")])];
+        assert!(check(&allow, &headers("x-tenant", &["a"])));
+        assert!(!check(&allow, &headers("x-tenant", &["a", "a"])));
+        assert!(!check(&allow, &headers("x-tenant", &["a", "b"])));
+        assert!(!check(&allow, &headers("x-tenant", &["b", "a"])));
+        let joined = [policy(false, vec![condition("x-tenant", "a, b")])];
+        assert!(
+            check(&joined, &headers("x-tenant", &["a", "b"])),
+            "the combined value"
+        );
+        let agent = [policy(false, vec![condition("user-agent", "Mozilla/*")])];
+        assert!(
+            check(
+                &agent,
+                &headers("user-agent", &["Mozilla/5.0 (KHTML, like Gecko)"])
+            ),
+            "commas inside one line stay part of the value"
+        );
+
+        let deny = [policy(true, vec![condition("x-role", "admin")])];
+        assert!(check(&deny, &headers("x-role", &["user"])));
+        assert!(check(&deny, &HeaderMap::new()));
+        assert!(!check(&deny, &headers("x-role", &["admin"])));
+        assert!(!check(&deny, &headers("x-role", &["user, admin"])));
+        assert!(!check(&deny, &headers("x-role", &["user,admin"])));
+        assert!(!check(&deny, &headers("x-role", &["user", "admin"])));
+        assert!(!check(&deny, &headers("x-role", &["admin", "user"])));
+        let deny_joined = [policy(true, vec![condition("x-role", "a, b")])];
+        assert!(!check(&deny_joined, &headers("x-role", &["a", "b"])));
     }
 
     const ISSUER: &str = "https://issuer.example.com";

@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use http::header::{AUTHORIZATION, HOST, TE, WWW_AUTHENTICATE};
-use http::{HeaderValue, Request, Response, StatusCode, Uri, Version};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
@@ -51,18 +51,20 @@ fn hex(b: u8) -> Option<u8> {
 
 /// Normalize a request path: decode percent-encoded unreserved characters,
 /// merge repeated slashes and remove `.` and `..` segments. Returns `None` for
-/// an encoded `/` or `\` or a raw `\`, which applications decode differently.
-/// Paths that do not start with `/` (such as `*`) are returned unchanged.
+/// what applications read differently: a target that is not a path (such as
+/// `*` or the authority of a CONNECT request), an encoded `/` or `\`, a raw
+/// `\`, and `;` or `%3B`, which some servers treat as the start of path
+/// parameters and others as part of the segment.
 pub fn normalize_path(raw: &str) -> Option<String> {
     if !raw.starts_with('/') {
-        return Some(raw.to_owned());
+        return None;
     }
     let bytes = raw.as_bytes();
     let mut decoded = String::with_capacity(raw.len());
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' {
+        if b == b'\\' || b == b';' {
             return None;
         }
         if b == b'%'
@@ -72,7 +74,7 @@ pub fn normalize_path(raw: &str) -> Option<String> {
             )
         {
             let c = hi * 16 + lo;
-            if c == b'/' || c == b'\\' {
+            if matches!(c, b'/' | b'\\' | b';') {
                 return None;
             }
             if is_unreserved(c) {
@@ -366,7 +368,7 @@ fn reject_token(state: &ProxyState, caller: &Caller<'_>, reason: &str) -> Respon
 async fn check_and_forward(
     state: &ProxyState,
     ctx: &Ctx,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
 ) -> Response<Body> {
     let snapshot = state.config.load_full();
     let caller = Caller {
@@ -374,7 +376,7 @@ async fn check_and_forward(
         peer: ctx.conn.peer.as_deref(),
         port: ctx.conn.port,
     };
-    let path = match check_request(state, &snapshot.inbound, &caller, &req) {
+    let path = match check_request(state, &snapshot.inbound, &caller, &mut req) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -382,18 +384,48 @@ async fn check_and_forward(
     forward(ctx, req, &path).await
 }
 
-/// Normalize the path, verify a bearer token against the JWT issuers and apply
-/// the access policies. Returns the normalized path, or the reply for a request
-/// that is refused.
+/// Refuse more than one Host header, which another hop could read differently,
+/// and set Host to the URI authority of an absolute-form or HTTP/2 request,
+/// which routing uses (RFC 9112, section 3.2.2).
+fn unify_host<B>(req: &mut Request<B>) -> Result<(), Response<Body>> {
+    if req.headers().get_all(HOST).iter().nth(1).is_some() {
+        return Err(local_reply(
+            StatusCode::BAD_REQUEST,
+            "more than one Host header",
+        ));
+    }
+    if let Some(authority) = req.uri().authority() {
+        let Ok(host) = HeaderValue::from_str(authority.as_str()) else {
+            return Err(local_reply(
+                StatusCode::BAD_REQUEST,
+                "invalid request target",
+            ));
+        };
+        req.headers_mut().insert(HOST, host);
+    }
+    Ok(())
+}
+
+/// Refuse requests that the application could read differently, make the Host
+/// header unambiguous, normalize the path, verify a bearer token against the
+/// JWT issuers and apply the access policies. Returns the normalized path, or
+/// the reply for a request that is refused.
 pub(crate) fn check_request<B>(
     state: &ProxyState,
     inbound: &InboundCfg,
     caller: &Caller<'_>,
-    req: &Request<B>,
+    req: &mut Request<B>,
 ) -> Result<String, Response<Body>> {
+    if req.method() == Method::CONNECT {
+        return Err(local_reply(
+            StatusCode::BAD_REQUEST,
+            "invalid request target",
+        ));
+    }
     let Some(path) = normalize_path(req.uri().path()) else {
         return Err(local_reply(StatusCode::BAD_REQUEST, "invalid request path"));
     };
+    unify_host(req)?;
 
     let mut verified = None;
     if !inbound.jwt_issuers.is_empty() {
@@ -488,6 +520,8 @@ async fn forward(ctx: &Ctx, req: Request<Incoming>, path: &str) -> Response<Body
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "localhost".into());
+        // HTTP/2 carries the host in `:authority` only.
+        parts.headers.remove(HOST);
         Uri::builder()
             .scheme("http")
             .authority(authority)
@@ -542,7 +576,28 @@ mod tests {
         assert_eq!(n("/a%5Cb"), None, "encoded backslash");
         assert_eq!(n("/a\\b"), None, "raw backslash");
         assert_eq!(n("/50%").as_deref(), Some("/50%"));
-        assert_eq!(n("*").as_deref(), Some("*"));
+    }
+
+    /// Scenario: Ambiguous requests get 400 on ports checked per request
+    #[test]
+    fn paths_with_parameters_and_other_targets_are_refused() {
+        let n = |p: &str| normalize_path(p);
+        for p in [
+            "/admin;x",
+            "/public/..;/admin",
+            "/a%3Bb",
+            "/a%3bb",
+            "*",
+            "",
+            "a",
+        ] {
+            assert_eq!(n(p), None, "{p:?}");
+        }
+        assert_eq!(
+            n("/a%3Ab").as_deref(),
+            Some("/a%3Ab"),
+            "other reserved characters stay"
+        );
     }
 
     #[test]

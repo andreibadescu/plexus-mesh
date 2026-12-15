@@ -149,7 +149,7 @@ async fn raw_status(port: u16, request: &str) -> u16 {
     let mut s = TcpStream::connect(local(port)).await.unwrap();
     s.write_all(request.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
     String::from_utf8_lossy(&buf)
         .split_whitespace()
         .nth(1)
@@ -437,5 +437,31 @@ accessPolicies:
         )
         .is_some_and(|n| n >= 2.0),
         "{m}"
+    );
+}
+
+/// Scenario: Gateway refuses requests that are not for a path
+#[tokio::test]
+async fn gateway_refuses_requests_that_are_not_for_a_path() {
+    let s = Setup::new().await;
+    let (_mesh, _api, _gateway) = start(&s.yaml("", "")).await;
+    let host = format!("Host: {HOST}\r\nConnection: close\r\n\r\n");
+    for line in [
+        format!("CONNECT {HOST}:443 HTTP/1.1"),
+        "OPTIONS * HTTP/1.1".to_owned(),
+        "GET /public;x HTTP/1.1".to_owned(),
+        "GET /public/..;/private HTTP/1.1".to_owned(),
+        "GET /public%3Bx HTTP/1.1".to_owned(),
+    ] {
+        assert_eq!(
+            raw_status(s.http, &format!("{line}\r\n{host}")).await,
+            400,
+            "{line}"
+        );
+    }
+    assert_eq!(s.app_requests(), 0, "none reached api");
+    assert_eq!(
+        raw_status(s.http, &format!("GET /public HTTP/1.1\r\n{host}")).await,
+        200
     );
 }

@@ -118,11 +118,19 @@ fn bearer(token: &str) -> String {
 /// Send a raw HTTP/1.1 request line, so the path reaches the proxy byte for byte.
 /// Returns the status and the path the application saw.
 async fn raw_get(port: u16, path: &str) -> (u16, Option<String>) {
+    raw(
+        port,
+        &format!("GET {path} HTTP/1.1\r\nHost: api.demo:8080\r\nConnection: close\r\n\r\n"),
+    )
+    .await
+}
+
+/// Send `req` as is. Returns the status and the path the application saw.
+async fn raw(port: u16, req: &str) -> (u16, Option<String>) {
     let mut s = tokio::net::TcpStream::connect(local(port)).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: api.demo:8080\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
     let text = String::from_utf8_lossy(&buf);
     let status = text
         .split_whitespace()
@@ -233,6 +241,46 @@ async fn paths_are_normalized_before_matching() {
         raw_get(s.inbound, "/public/./%7Euser//a?x=1").await,
         (200, Some("/public/~user/a?x=1".to_owned())),
         "the app sees the normalized path and the original query"
+    );
+    assert_eq!(s.app_requests(), 1);
+}
+
+/// Scenario: Ambiguous requests get 400 on ports checked per request
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ambiguous_requests_get_400_on_ports_checked_per_request() {
+    let s = Setup::new().await;
+    let yaml = s.yaml(
+        "mtlsMode: PERMISSIVE",
+        &access_policy(
+            "DENY",
+            r#"{ paths: ["/admin*"] }, { headers: { host: [blocked.example] } }"#,
+        ),
+    );
+    let mesh = Mesh::start(&yaml).await;
+    let _api = mesh.proxy("api", "api-token").await;
+    for path in ["/admin;x", "/public/..;/admin", "/a%3Bb"] {
+        assert_eq!(raw_get(s.inbound, path).await.0, 400, "{path}");
+    }
+    let close = "Connection: close\r\n\r\n";
+    let host = "Host: api.demo:8080\r\n";
+    for req in [
+        format!("OPTIONS * HTTP/1.1\r\n{host}{close}"),
+        format!("CONNECT api.demo:8080 HTTP/1.1\r\n{host}{close}"),
+        format!("GET / HTTP/1.1\r\n{host}Host: other.example\r\n{close}"),
+    ] {
+        assert_eq!(raw(s.inbound, &req).await.0, 400, "{req:?}");
+    }
+    assert_eq!(s.app_requests(), 0, "none reached the application");
+
+    // An absolute-form request is checked and forwarded with its authority as Host.
+    let blocked = format!("GET http://blocked.example/ HTTP/1.1\r\n{host}{close}");
+    assert_eq!(raw(s.inbound, &blocked).await.0, 403);
+    let admitted = format!(
+        "GET http://api.demo:8080/a HTTP/1.1\r\nHost: blocked.example\r\nx-echo-expect-host: api.demo:8080\r\n{close}"
+    );
+    assert_eq!(
+        raw(s.inbound, &admitted).await,
+        (200, Some("/a".to_owned()))
     );
     assert_eq!(s.app_requests(), 1);
 }

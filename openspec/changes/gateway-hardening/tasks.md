@@ -2,11 +2,11 @@
 
 ## 1. Request checks
 
-- [ ] 1.1 Refuse targets that are not paths and paths with `;` or `%3B` in the
+- [x] 1.1 Refuse targets that are not paths and paths with `;` or `%3B` in the
   shared request check; unit tests
-- [ ] 1.2 Host rules (one Host, authority as Host) in the shared request check,
+- [x] 1.2 Host rules (one Host, authority as Host) in the shared request check,
   before the access policies, for gateways and ports checked per request
-- [ ] 1.3 Header conditions: combined value for ALLOW, lines, elements and
+- [x] 1.3 Header conditions: combined value for ALLOW, lines, elements and
   combined value for DENY; unit tests
 
 ## 2. Gateway connections

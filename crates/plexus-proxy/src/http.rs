@@ -51,16 +51,10 @@ pub struct Edge {
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const FORWARDED_PROTO: &str = "x-forwarded-proto";
 
-/// Use the normalized path for routing and forwarding, make the Host header
-/// match the authority that routing uses, and record the client in the
-/// forwarded headers.
+/// Use the normalized path for routing and forwarding, and record the client
+/// in the forwarded headers. The request check has already made the Host header
+/// match the authority that routing uses.
 fn prepare_edge_request<B>(req: &mut Request<B>, path: &str, edge: Edge) -> Result<(), ()> {
-    // An absolute-form or HTTP/2 request is routed by its URI authority, so the
-    // backend must not see another host (RFC 9112, section 3.2.2).
-    if let Some(authority) = req.uri().authority() {
-        let host = HeaderValue::from_str(authority.as_str()).map_err(|_| ())?;
-        req.headers_mut().insert(HOST, host);
-    }
     let path_and_query = match req.uri().query() {
         Some(q) => format!("{path}?{q}"),
         None => path.to_owned(),
@@ -247,23 +241,16 @@ async fn route_and_forward(
     let snapshot = state.config.load_full();
     let none = String::new;
     if let Some(edge) = ctx.edge {
-        // Another hop could pick the other one.
-        if req.headers().get_all(HOST).iter().nth(1).is_some() {
-            return (
-                none(),
-                local_reply(StatusCode::BAD_REQUEST, "more than one Host header"),
-            );
-        }
         let caller = crate::inbound_http::Caller {
             listener: &ctx.listener,
             peer: None,
             port: edge.port,
         };
-        let path = match crate::inbound_http::check_request(state, &snapshot.inbound, &caller, &req)
-        {
-            Ok(path) => path,
-            Err(resp) => return (none(), resp),
-        };
+        let path =
+            match crate::inbound_http::check_request(state, &snapshot.inbound, &caller, &mut req) {
+                Ok(path) => path,
+                Err(resp) => return (none(), resp),
+            };
         if prepare_edge_request(&mut req, &path, edge).is_err() {
             return (
                 none(),
