@@ -224,8 +224,17 @@ async fn tunnel(
         .pick(None)
         .ok_or_else(|| "no egress gateway endpoint".to_owned())?;
     let authority = external_key(&target.host, target.port);
+    // The cluster's connect timeout bounds the TCP and mTLS handshakes.
+    let io = match cluster.connect(&ep).await {
+        Ok(io) => io,
+        Err(e) => {
+            cluster.record(&ep, false);
+            return Err(e.to_string());
+        }
+    };
+    cluster.record(&ep, true);
+    // A refusal by the gateway is an answer, not an endpoint failure.
     let open = async {
-        let io = cluster.connect(&ep).await.map_err(|e| e.to_string())?;
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(io))
                 .await
@@ -246,18 +255,9 @@ async fn tunnel(
         hyper::upgrade::on(resp).await.map_err(|e| e.to_string())
     };
     match tokio::time::timeout(CONNECT_TIMEOUT, open).await {
-        Ok(Ok(upgraded)) => {
-            cluster.record(&ep, true);
-            Ok(Box::new(TokioIo::new(upgraded)))
-        }
-        Ok(Err(e)) => {
-            cluster.record(&ep, false);
-            Err(e)
-        }
-        Err(_) => {
-            cluster.record(&ep, false);
-            Err("egress gateway tunnel timed out".into())
-        }
+        Ok(Ok(upgraded)) => Ok(Box::new(TokioIo::new(upgraded))),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("egress gateway tunnel timed out".into()),
     }
 }
 
