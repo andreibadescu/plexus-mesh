@@ -242,22 +242,38 @@ impl AppClient {
 struct Ctx {
     conn: Conn,
     app: AppClient,
+    /// Requests reach the application over HTTP/1.1 whatever their version.
+    app_http1: bool,
 }
 
-/// Serve HTTP/1.1 or h2c on `io`, checking every request. A plaintext connection
-/// is closed when the mTLS mode becomes STRICT.
+/// How a connection served here speaks HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// HTTP/1.1 or h2c, passed to the application in the same version.
+    Auto,
+    /// HTTP/2 between proxies, passed to the application as HTTP/1.1.
+    BetweenProxies,
+}
+
+/// Serve `io` request by request. On a port checked per request each request
+/// gets the full check; on another port, the connection's access check. A
+/// connection is closed when a new config refuses it: plaintext once the mode
+/// is STRICT, or a peer that the policies of a port not checked per request no
+/// longer admit.
 pub async fn serve<IO>(
     state: Arc<ProxyState>,
     conn: Conn,
     io: IO,
+    protocol: Protocol,
     mut changes: tokio::sync::watch::Receiver<u64>,
 ) where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let plaintext = conn.peer.is_none();
+    let (listener, peer, port) = (conn.listener.clone(), conn.peer.clone(), conn.port);
     let ctx = Arc::new(Ctx {
         app: AppClient::new(SocketAddr::from((Ipv4Addr::LOCALHOST, conn.port))),
         conn,
+        app_http1: protocol == Protocol::BetweenProxies,
     });
     let svc_state = state.clone();
     let service = service_fn(move |req: Request<Incoming>| {
@@ -265,12 +281,45 @@ pub async fn serve<IO>(
         let ctx = ctx.clone();
         async move { Ok::<_, Infallible>(handle(&state, &ctx, req).await) }
     });
-    let builder = auto::Builder::new(TokioExecutor::new());
-    let serving = builder.serve_connection(TokioIo::new(io), service);
+    let io = TokioIo::new(io);
+    let serving: Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>> = match protocol {
+        Protocol::Auto => Box::pin(async move {
+            auto::Builder::new(TokioExecutor::new())
+                .serve_connection(io, service)
+                .await
+        }),
+        Protocol::BetweenProxies => Box::pin(async move {
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .max_header_list_size(crate::cluster::MAX_HEADER_LIST_SIZE)
+                .serve_connection(io, service)
+                .await
+                .map_err(Into::into)
+        }),
+    };
     let revoked = async {
-        while plaintext && changes.changed().await.is_ok() {
-            if state.config.load().inbound.mtls_mode == MtlsMode::Strict {
+        while changes.changed().await.is_ok() {
+            let snapshot = state.config.load();
+            if peer.is_none() && snapshot.inbound.mtls_mode == MtlsMode::Strict {
                 tracing::debug!("plaintext connection closed: mode is STRICT");
+                return;
+            }
+            if snapshot.inbound.checks_requests(port) {
+                continue;
+            }
+            if let Err(reason) = authorize(
+                &snapshot.inbound.access_policies,
+                peer.as_deref(),
+                port,
+                None,
+            ) {
+                state
+                    .metrics
+                    .authz_denied
+                    .get_or_create(&ListenerLabels {
+                        listener: listener.clone(),
+                    })
+                    .inc();
+                tracing::debug!(%listener, peer = peer.as_deref().unwrap_or(""), port, %reason, "open connection closed after config change");
                 return;
             }
         }
@@ -376,9 +425,30 @@ async fn check_and_forward(
         peer: ctx.conn.peer.as_deref(),
         port: ctx.conn.port,
     };
-    let path = match check_request(state, &snapshot.inbound, &caller, &mut req) {
-        Ok(path) => path,
-        Err(resp) => return resp,
+    let path = if snapshot.inbound.checks_requests(caller.port) {
+        match check_request(state, &snapshot.inbound, &caller, &mut req) {
+            Ok(path) => path,
+            Err(resp) => return resp,
+        }
+    } else {
+        // The connection's check, against the current policies.
+        if let Err(reason) = authorize(
+            &snapshot.inbound.access_policies,
+            caller.peer,
+            caller.port,
+            None,
+        ) {
+            state
+                .metrics
+                .authz_denied
+                .get_or_create(&ListenerLabels {
+                    listener: caller.listener.to_owned(),
+                })
+                .inc();
+            tracing::debug!(listener = caller.listener, peer = caller.peer.unwrap_or(""), port = caller.port, %reason, "request refused by policy");
+            return local_reply(StatusCode::FORBIDDEN, "access denied");
+        }
+        req.uri().path().to_owned()
     };
     drop(snapshot);
     forward(ctx, req, &path).await
@@ -509,7 +579,7 @@ async fn forward(ctx: &Ctx, req: Request<Incoming>, path: &str) -> Response<Body
         Some(q) => format!("{path}?{q}"),
         None => path.to_owned(),
     };
-    let uri = if parts.version == Version::HTTP_2 {
+    let uri = if parts.version == Version::HTTP_2 && !ctx.app_http1 {
         if wants_trailers {
             parts
                 .headers
@@ -535,6 +605,13 @@ async fn forward(ctx: &Ctx, req: Request<Incoming>, path: &str) -> Response<Body
             .path_and_query(path_and_query)
             .build()
     } else {
+        // HTTP/1.1 carries the authority of an HTTP/2 or absolute-form request in Host.
+        if let Some(authority) = parts.uri.authority() {
+            let Ok(host) = HeaderValue::from_str(authority.as_str()) else {
+                return local_reply(StatusCode::BAD_REQUEST, "invalid request target");
+            };
+            parts.headers.insert(HOST, host);
+        }
         parts.version = Version::HTTP_11;
         path_and_query.parse::<Uri>().map_err(Into::into)
     };

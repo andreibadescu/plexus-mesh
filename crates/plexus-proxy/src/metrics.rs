@@ -26,6 +26,13 @@ pub struct OverflowLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct UpstreamConnectionLabels {
+    pub cluster: String,
+    /// `http1` or `http2`.
+    pub protocol: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct TcpLabels {
     pub listener: String,
     pub mtls: String,
@@ -70,6 +77,7 @@ pub struct Metrics {
     pub retries: Family<ClusterLabels, Counter>,
     pub overflow: Family<OverflowLabels, Counter>,
     pub ejections: Family<ClusterLabels, Counter>,
+    pub upstream_connections: Family<UpstreamConnectionLabels, Counter>,
     pub tcp_connections: Family<TcpLabels, Counter>,
     pub tls_handshakes: Family<TlsLabels, Counter>,
     pub authz_denied: Family<ListenerLabels, Counter>,
@@ -94,6 +102,7 @@ impl Default for Metrics {
         let retries = Family::<ClusterLabels, Counter>::default();
         let overflow = Family::<OverflowLabels, Counter>::default();
         let ejections = Family::<ClusterLabels, Counter>::default();
+        let upstream_connections = Family::<UpstreamConnectionLabels, Counter>::default();
         let tcp_connections = Family::<TcpLabels, Counter>::default();
         let tls_handshakes = Family::<TlsLabels, Counter>::default();
         let authz_denied = Family::<ListenerLabels, Counter>::default();
@@ -128,6 +137,11 @@ impl Default for Metrics {
             "plexus_outlier_ejections",
             "Endpoints ejected by outlier detection",
             ejections.clone(),
+        );
+        registry.register(
+            "plexus_upstream_connections",
+            "HTTP connections opened to upstream endpoints by cluster and protocol",
+            upstream_connections.clone(),
         );
         registry.register(
             "plexus_tcp_connections",
@@ -186,6 +200,7 @@ impl Default for Metrics {
             retries,
             overflow,
             ejections,
+            upstream_connections,
             tcp_connections,
             tls_handshakes,
             authz_denied,

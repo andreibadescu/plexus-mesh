@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use plexus_identity::{MESH_ALPN, peer_identity};
+use plexus_identity::{MESH_ALPN, MESH_H2_ALPN, peer_identity};
 use rustls::server::{Accepted, Acceptor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -12,6 +12,7 @@ use tokio_rustls::StartHandshake;
 
 use crate::ProxyState;
 use crate::config::{ListenerCfg, MtlsMode};
+use crate::inbound_http::Protocol;
 use crate::listener::original_dst;
 use crate::metrics::TcpLabels;
 
@@ -145,11 +146,17 @@ pub async fn handle(
             let peer = peer_identity(tls.get_ref().1).unwrap_or_default();
             count(state, &cfg.name, "true", &peer);
             let peer = Some(peer.as_str()).filter(|p| !p.is_empty());
-            if per_request {
-                crate::inbound_http::serve(state.clone(), conn(peer), tls, changes).await;
+            let between_proxies = tls.get_ref().1.alpn_protocol() == Some(MESH_H2_ALPN);
+            if !per_request && denied(peer) {
                 return;
             }
-            if denied(peer) {
+            if per_request || between_proxies {
+                let protocol = if between_proxies {
+                    Protocol::BetweenProxies
+                } else {
+                    Protocol::Auto
+                };
+                crate::inbound_http::serve(state.clone(), conn(peer), tls, protocol, changes).await;
                 return;
             }
             if let Ok(mut app) = TcpStream::connect(target).await {
@@ -169,7 +176,8 @@ pub async fn handle(
             // Application TLS cannot be parsed, so it gets the per-connection check.
             if per_request && buf.first() != Some(&TLS_HANDSHAKE_RECORD) {
                 let io = crate::inbound_http::Rewind::new(buf, stream);
-                crate::inbound_http::serve(state.clone(), conn(None), io, changes).await;
+                crate::inbound_http::serve(state.clone(), conn(None), io, Protocol::Auto, changes)
+                    .await;
                 return;
             }
             if denied(None) {

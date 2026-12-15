@@ -50,7 +50,10 @@ pub struct ProxyState {
     pub clusters: ClusterManager,
     pub metrics: Arc<Metrics>,
     pub certs: Arc<CertStore>,
+    /// Mesh mTLS on the inbound listener, with HTTP/2 between proxies.
     pub(crate) inbound_tls: Arc<ServerConfig>,
+    /// Mesh mTLS on egress listeners, which carry tunnels only.
+    pub(crate) egress_tls: Arc<ServerConfig>,
     listeners: tokio::sync::Mutex<HashMap<SocketAddr, Running>>,
     /// Client TLS configs by allowed identities; the certificate is read per handshake.
     client_tls: std::sync::Mutex<HashMap<Vec<String>, Arc<rustls::ClientConfig>>>,
@@ -76,7 +79,8 @@ impl ProxyState {
             version: ArcSwap::from_pointee(String::new()),
             clusters: ClusterManager::new(certs.clone(), metrics.clone()),
             metrics,
-            inbound_tls: plexus_identity::server_config(&certs)?,
+            inbound_tls: plexus_identity::inbound_server_config(&certs)?,
+            egress_tls: plexus_identity::server_config(&certs)?,
             certs,
             listeners: tokio::sync::Mutex::new(HashMap::new()),
             client_tls: std::sync::Mutex::new(HashMap::new()),

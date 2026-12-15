@@ -31,6 +31,9 @@ enum Command {
         connect: Option<std::net::SocketAddr>,
         #[arg(long, default_value_t = 1)]
         count: u32,
+        /// Requests in flight at once, each on its own connection.
+        #[arg(long, default_value_t = 1)]
+        concurrency: u32,
         /// Extra header as name=value; repeatable.
         #[arg(long = "header", value_parser = parse_header)]
         headers: Vec<(String, String)>,
@@ -92,6 +95,7 @@ async fn main() -> Result<()> {
             url,
             connect,
             count,
+            concurrency,
             headers,
             ca_pem,
         } => {
@@ -99,8 +103,15 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let outcomes =
-                plexus_echo::tally(&url, connect, count, &headers, ca_pem.as_deref()).await?;
+            let outcomes = plexus_echo::tally_concurrent(
+                &url,
+                connect,
+                count,
+                concurrency,
+                &headers,
+                ca_pem.as_deref(),
+            )
+            .await?;
             for (outcome, n) in outcomes {
                 println!("{n} {outcome}");
             }

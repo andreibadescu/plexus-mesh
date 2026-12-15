@@ -3,12 +3,15 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+use http::header::HOST;
+use http::uri::Authority;
+use http::{Method, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
@@ -22,7 +25,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
 use crate::config::{ClusterCfg, EndpointCfg, LbPolicy, UpstreamProtocol};
-use crate::metrics::{ClusterLabels, Metrics, OverflowLabels};
+use crate::metrics::{ClusterLabels, Metrics, OverflowLabels, UpstreamConnectionLabels};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = UnsyncBoxBody<Bytes, BoxError>;
@@ -30,8 +33,57 @@ pub type Body = UnsyncBoxBody<Bytes, BoxError>;
 pub trait Io: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Io for T {}
 
+/// Longest header list on HTTP/2 between proxies: hyper's HTTP/1.1 read
+/// buffer, so that what passes over HTTP/1.1 passes here too.
+pub const MAX_HEADER_LIST_SIZE: u32 = 8192 + 4096 * 100;
 /// Longest ejection, whatever the multiplier.
 const MAX_EJECTION: Duration = Duration::from_secs(300);
+
+/// A connection to send one request on.
+enum Upstream {
+    H1(http1::SendRequest<Body>),
+    H2(http2::SendRequest<Body>),
+}
+
+/// The HTTP/2 target of an HTTP/1.1 request for HTTP/2 between proxies:
+/// `http://<Host><path>`, with `upstream` for a missing or empty Host. `None`
+/// for what HTTP/2 cannot carry the same way: CONNECT, a target that is not a
+/// path, more than one Host or a Host that is not a valid authority.
+fn h2_target<B>(req: &Request<B>) -> Option<Uri> {
+    if req.method() == Method::CONNECT {
+        return None;
+    }
+    let path = req.uri().path_and_query()?;
+    if !path.as_str().starts_with('/') {
+        return None;
+    }
+    let mut hosts = req.headers().get_all(HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (_, Some(_)) => return None,
+        (None, None) => "upstream",
+        (Some(h), None) => match h.to_str().ok()? {
+            "" => "upstream",
+            h => h,
+        },
+    };
+    // HTTP/2 authorities carry no user information (RFC 9113, section 8.3.1).
+    let authority: Authority = host.parse().ok().filter(|_| !host.contains('@'))?;
+    Uri::builder()
+        .scheme("http")
+        .authority(authority)
+        .path_and_query(path.clone())
+        .build()
+        .ok()
+}
+
+/// Rewrite an HTTP/1.1 request for HTTP/2 between proxies with `uri` from [`h2_target`].
+fn into_h2<B>(req: Request<B>, uri: Uri) -> Request<B> {
+    let (mut parts, body) = req.into_parts();
+    parts.headers.remove(HOST);
+    parts.uri = uri;
+    parts.version = Version::HTTP_2;
+    Request::from_parts(parts, body)
+}
 /// How often a request waiting for a connection re-checks the idle pool.
 const PENDING_POLL: Duration = Duration::from_millis(5);
 
@@ -53,7 +105,12 @@ struct Ejection {
 
 pub struct EndpointState {
     pub cfg: EndpointCfg,
+    /// Mesh mTLS offering [`plexus_identity::MESH_ALPN`] only.
     tls: Option<Arc<ClientConfig>>,
+    /// Mesh mTLS also offering HTTP/2 between proxies, for HTTP/1.1 requests.
+    http_tls: Option<Arc<ClientConfig>>,
+    /// The endpoint's proxy answered an offer of HTTP/2 with HTTP/1.1.
+    h1_peer: AtomicBool,
     active: AtomicU32,
     failures: AtomicU32,
     ejection: Mutex<Ejection>,
@@ -75,17 +132,25 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl EndpointState {
     fn new(cfg: EndpointCfg, certs: &Arc<CertStore>) -> anyhow::Result<Self> {
-        let tls = if cfg.identities.is_empty() {
-            None
+        let (tls, http_tls) = if cfg.identities.is_empty() {
+            (None, None)
         } else {
-            Some(plexus_identity::client_config(
-                certs,
-                cfg.identities.clone(),
-            )?)
+            (
+                Some(plexus_identity::client_config(
+                    certs,
+                    cfg.identities.clone(),
+                )?),
+                Some(plexus_identity::http_client_config(
+                    certs,
+                    cfg.identities.clone(),
+                )?),
+            )
         };
         Ok(Self {
             cfg,
             tls,
+            http_tls,
+            h1_peer: AtomicBool::new(false),
             active: AtomicU32::new(0),
             failures: AtomicU32::new(0),
             ejection: Mutex::new(Ejection::default()),
@@ -330,6 +395,17 @@ impl ClusterState {
 
     /// Open a transport connection to `ep`, with mesh mTLS when the endpoint requires it.
     pub async fn connect(&self, ep: &EndpointState) -> Result<Box<dyn Io>, UpstreamError> {
+        Ok(self.connect_with(ep, ep.tls.as_ref()).await?.0)
+    }
+
+    /// Open a transport connection to `ep`, with mesh mTLS from `tls` when the
+    /// endpoint requires it. The flag says whether the peer chose HTTP/2
+    /// between proxies.
+    async fn connect_with(
+        &self,
+        ep: &EndpointState,
+        tls: Option<&Arc<ClientConfig>>,
+    ) -> Result<(Box<dyn Io>, bool), UpstreamError> {
         let timeout = self.cfg.load().connect_timeout;
         let addr = ep.cfg.addr;
         let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
@@ -337,8 +413,8 @@ impl ClusterState {
             .map_err(|_| UpstreamError::Connect(format!("{addr}: timed out")))?
             .map_err(|e| UpstreamError::Connect(format!("{addr}: {e}")))?;
         let _ = tcp.set_nodelay(true);
-        let Some(tls) = &ep.tls else {
-            return Ok(Box::new(tcp));
+        let Some(tls) = tls else {
+            return Ok((Box::new(tcp), false));
         };
         let connector = tokio_rustls::TlsConnector::from(tls.clone());
         let name = ServerName::IpAddress(addr.ip().into());
@@ -346,10 +422,23 @@ impl ClusterState {
             .await
             .map_err(|_| UpstreamError::Connect(format!("{addr}: TLS handshake timed out")))?
             .map_err(|e| UpstreamError::Connect(format!("{addr}: TLS: {e}")))?;
-        Ok(Box::new(stream))
+        let h2 = stream.get_ref().1.alpn_protocol() == Some(plexus_identity::MESH_H2_ALPN);
+        Ok((Box::new(stream), h2))
     }
 
-    /// Send one HTTP request to `ep` over a pooled connection.
+    fn count_connection(&self, protocol: &str) {
+        self.metrics
+            .upstream_connections
+            .get_or_create(&UpstreamConnectionLabels {
+                cluster: self.name(),
+                protocol: protocol.to_owned(),
+            })
+            .inc();
+    }
+
+    /// Send one HTTP request to `ep` over a pooled connection. HTTP/1.1
+    /// requests to a meshed endpoint go over HTTP/2 between proxies when the
+    /// endpoint's proxy accepts it and the request can be carried that way.
     pub async fn send(
         &self,
         ep: &Arc<EndpointState>,
@@ -363,28 +452,116 @@ impl ClusterState {
                 sender.send_request(req).await.map_err(reset)
             }
             _ => {
-                let mut sender = match ep.take_idle_h1() {
-                    Some(s) => s,
-                    None => match self.connection_slot(ep).await? {
-                        Err(idle) => idle,
-                        Ok(slot) => {
-                            let io = self.connect(ep).await?;
-                            let (sender, conn) = http1::handshake(TokioIo::new(io))
+                let target = ep.http_tls.as_ref().and_then(|_| h2_target(&req));
+                let mut sender = match target {
+                    Some(uri) => match self.mesh_sender(ep).await? {
+                        Upstream::H2(mut sender) => {
+                            sender.ready().await.map_err(reset)?;
+                            let mut resp = sender
+                                .send_request(into_h2(req, uri))
                                 .await
-                                .map_err(|e| UpstreamError::Connect(e.to_string()))?;
-                            tokio::spawn(async move {
-                                let _slot = slot;
-                                let _ = conn.await;
-                            });
-                            sender
+                                .map_err(reset)?;
+                            // For the downstream connection, which may be HTTP/1.1.
+                            *resp.version_mut() = Version::HTTP_11;
+                            return Ok(resp);
                         }
+                        Upstream::H1(sender) => sender,
                     },
+                    None => self.h1_sender(ep).await?,
                 };
                 let fut = sender.send_request(req);
                 lock(&ep.h1_idle).push(sender);
                 fut.await.map_err(reset)
             }
         }
+    }
+
+    /// An idle or new HTTP/1.1 connection offering [`plexus_identity::MESH_ALPN`] only.
+    async fn h1_sender(
+        &self,
+        ep: &EndpointState,
+    ) -> Result<http1::SendRequest<Body>, UpstreamError> {
+        if let Some(s) = ep.take_idle_h1() {
+            return Ok(s);
+        }
+        let slot = match self.connection_slot(ep).await? {
+            Err(idle) => return Ok(idle),
+            Ok(slot) => slot,
+        };
+        let io = self.connect(ep).await?;
+        self.h1_handshake(io, slot).await
+    }
+
+    async fn h1_handshake(
+        &self,
+        io: Box<dyn Io>,
+        slot: ConnSlot,
+    ) -> Result<http1::SendRequest<Body>, UpstreamError> {
+        let (sender, conn) = http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(|e| UpstreamError::Connect(e.to_string()))?;
+        self.count_connection("http1");
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+
+    /// The connection for an HTTP/1.1 request to a meshed endpoint: its open
+    /// HTTP/2 connection, an idle HTTP/1.1 one, or a new one offering both.
+    /// Until the endpoint has answered with HTTP/1.1, new connections are
+    /// opened under its HTTP/2 lock, so concurrent first requests share one.
+    async fn mesh_sender(&self, ep: &EndpointState) -> Result<Upstream, UpstreamError> {
+        if ep.h1_peer.load(Ordering::Relaxed) {
+            if let Some(s) = ep.take_idle_h1() {
+                return Ok(Upstream::H1(s));
+            }
+            return self.open_mesh(ep, None).await;
+        }
+        let mut h2 = ep.h2.lock().await;
+        if let Some(s) = h2.as_ref().filter(|s| !s.is_closed()) {
+            return Ok(Upstream::H2(s.clone()));
+        }
+        if let Some(s) = ep.take_idle_h1() {
+            return Ok(Upstream::H1(s));
+        }
+        self.open_mesh(ep, Some(&mut h2)).await
+    }
+
+    /// Open a mesh connection offering HTTP/2 between proxies and use the
+    /// protocol the peer chose. `h2` is the endpoint's HTTP/2 slot when the
+    /// caller holds its lock.
+    async fn open_mesh(
+        &self,
+        ep: &EndpointState,
+        h2: Option<&mut Option<http2::SendRequest<Body>>>,
+    ) -> Result<Upstream, UpstreamError> {
+        let slot = match self.connection_slot(ep).await? {
+            Err(idle) => return Ok(Upstream::H1(idle)),
+            Ok(slot) => slot,
+        };
+        let (io, negotiated_h2) = self.connect_with(ep, ep.http_tls.as_ref()).await?;
+        if !negotiated_h2 {
+            ep.h1_peer.store(true, Ordering::Relaxed);
+            return Ok(Upstream::H1(self.h1_handshake(io, slot).await?));
+        }
+        let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+            .max_header_list_size(MAX_HEADER_LIST_SIZE)
+            .handshake(TokioIo::new(io))
+            .await
+            .map_err(|e| UpstreamError::Connect(e.to_string()))?;
+        self.count_connection("http2");
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _ = conn.await;
+        });
+        ep.h1_peer.store(false, Ordering::Relaxed);
+        match h2 {
+            Some(h2) => *h2 = Some(sender.clone()),
+            None => *ep.h2.lock().await = Some(sender.clone()),
+        }
+        Ok(Upstream::H2(sender))
     }
 
     async fn h2_sender(
@@ -403,6 +580,7 @@ impl ClusterState {
         let (sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(io))
             .await
             .map_err(|e| UpstreamError::Connect(e.to_string()))?;
+        self.count_connection("http2");
         tokio::spawn(async move {
             let _slot = slot;
             let _ = conn.await;
@@ -497,5 +675,60 @@ impl ClusterManager {
             state.endpoints.store(Arc::new(endpoints));
         }
         self.clusters.store(Arc::new(prepared.next));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: Method, target: &str, hosts: &[&str]) -> Request<()> {
+        let mut b = Request::builder().method(method).uri(target);
+        for h in hosts {
+            b = b.header(HOST, *h);
+        }
+        b.body(()).unwrap()
+    }
+
+    /// Scenario: Requests that HTTP/2 cannot carry use HTTP/1.1
+    #[test]
+    fn requests_that_http2_cannot_carry_keep_http1() {
+        let target =
+            |m: Method, t: &str, h: &[&str]| h2_target(&request(m, t, h)).map(|u| u.to_string());
+        assert_eq!(
+            target(Method::GET, "/a?b=1", &["echo.demo:8080"]).as_deref(),
+            Some("http://echo.demo:8080/a?b=1")
+        );
+        assert_eq!(
+            target(Method::POST, "/", &[]).as_deref(),
+            Some("http://upstream/")
+        );
+        assert_eq!(
+            target(Method::GET, "/", &[""]).as_deref(),
+            Some("http://upstream/")
+        );
+        assert_eq!(target(Method::CONNECT, "echo:443", &["echo:443"]), None);
+        assert_eq!(target(Method::OPTIONS, "*", &["echo"]), None);
+        assert_eq!(
+            target(Method::GET, "/", &["a", "b"]),
+            None,
+            "two Host headers"
+        );
+        assert_eq!(target(Method::GET, "/", &["bad host"]), None);
+        assert_eq!(target(Method::GET, "/", &["user@echo"]), None);
+
+        let req = request(Method::GET, "/x", &["echo.demo:8080"]);
+        let uri = h2_target(&req).unwrap();
+        let mut req = req;
+        req.headers_mut()
+            .insert("x-keep", http::HeaderValue::from_static("1"));
+        let h2 = into_h2(req, uri);
+        assert_eq!(h2.version(), Version::HTTP_2);
+        assert_eq!(
+            h2.uri().authority().map(Authority::as_str),
+            Some("echo.demo:8080")
+        );
+        assert!(h2.headers().get(HOST).is_none());
+        assert_eq!(h2.headers()["x-keep"], "1");
     }
 }

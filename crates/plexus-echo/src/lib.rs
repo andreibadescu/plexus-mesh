@@ -365,6 +365,19 @@ pub async fn tally(
     headers: &[(&str, &str)],
     roots_pem: Option<&str>,
 ) -> Result<BTreeMap<String, u32>> {
+    tally_concurrent(url, connect, count, 1, headers, roots_pem).await
+}
+
+/// As [`tally`], with up to `concurrency` requests in flight, each on its own
+/// connection.
+pub async fn tally_concurrent(
+    url: &str,
+    connect: Option<SocketAddr>,
+    count: u32,
+    concurrency: u32,
+    headers: &[(&str, &str)],
+    roots_pem: Option<&str>,
+) -> Result<BTreeMap<String, u32>> {
     let uri: http::Uri = url.parse()?;
     let tls = match uri.scheme_str() {
         Some("https") => {
@@ -377,17 +390,44 @@ pub async fn tally(
         _ => None,
     };
     let (authority, path, addr) = target(url, connect).await?;
-    let mut out = BTreeMap::new();
+    let shared = Arc::new((
+        tls,
+        authority,
+        path,
+        headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<Vec<_>>(),
+    ));
+    let limit = Arc::new(tokio::sync::Semaphore::new(
+        usize::try_from(concurrency.max(1)).unwrap_or(1),
+    ));
+    let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..count {
-        let reply = match &tls {
-            None => get(addr, &authority, &path, headers).await,
-            Some((name, cfg)) => get_tls(addr, name, &authority, &path, headers, cfg.clone()).await,
-        };
-        let key = match reply {
-            Ok(r) => format!("{} {}", r.status, r.body.trim()),
-            Err(_) => "error".to_owned(),
-        };
-        *out.entry(key).or_insert(0) += 1;
+        let permit = limit.clone().acquire_owned().await?;
+        let shared = shared.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let (tls, authority, path, headers) = &*shared;
+            let headers: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let reply = match tls {
+                None => get(addr, authority, path, &headers).await,
+                Some((name, cfg)) => {
+                    get_tls(addr, name, authority, path, &headers, cfg.clone()).await
+                }
+            };
+            match reply {
+                Ok(r) => format!("{} {}", r.status, r.body.trim()),
+                Err(_) => "error".to_owned(),
+            }
+        });
+    }
+    let mut out = BTreeMap::new();
+    while let Some(key) = tasks.join_next().await {
+        *out.entry(key?).or_insert(0) += 1;
     }
     Ok(out)
 }

@@ -343,7 +343,7 @@ fn admitted(
 /// Serve one connection on an egress listener: mesh mTLS, then one CONNECT
 /// request whose request head must arrive within the gateway idle timeout.
 pub async fn serve(state: Arc<ProxyState>, cfg: Arc<ListenerCfg>, stream: TcpStream) {
-    let acceptor = tokio_rustls::TlsAcceptor::from(state.inbound_tls.clone());
+    let acceptor = tokio_rustls::TlsAcceptor::from(state.egress_tls.clone());
     let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => {

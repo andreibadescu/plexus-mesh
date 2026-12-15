@@ -11,6 +11,7 @@ mod config_distribution;
 mod config_scopes;
 mod egress;
 mod gateway;
+mod http2_between_proxies;
 mod proxy_traffic;
 mod request_policy;
 mod workload_identity;

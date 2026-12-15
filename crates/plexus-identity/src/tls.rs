@@ -22,6 +22,10 @@ use crate::{SpiffeId, uri_sans};
 
 /// ALPN protocol that marks mesh mTLS between proxies.
 pub const MESH_ALPN: &[u8] = b"plexus-mesh";
+/// ALPN protocol for HTTP/2 between proxies, carrying requests that the
+/// application receives as HTTP/1.1. Offered together with [`MESH_ALPN`], so
+/// peers that do not know it settle on that.
+pub const MESH_H2_ALPN: &[u8] = b"plexus-mesh-h2";
 
 /// The process-wide rustls crypto provider: aws-lc-rs, whose key exchange
 /// prefers the hybrid post-quantum group X25519MLKEM768 and falls back to
@@ -368,13 +372,23 @@ impl ClientCertVerifier for SpiffeClientVerifier {
 
 /// TLS 1.3 client config for calling a mesh endpoint that must present one of `expected`.
 pub fn client_config(store: &Arc<CertStore>, expected: Vec<String>) -> Result<Arc<ClientConfig>> {
-    client_config_with(store, expected, provider())
+    client_config_with(store, expected, provider(), &[MESH_ALPN])
+}
+
+/// As [`client_config`], also offering HTTP/2 between proxies ([`MESH_H2_ALPN`]),
+/// for HTTP/1.1 requests to a mesh endpoint.
+pub fn http_client_config(
+    store: &Arc<CertStore>,
+    expected: Vec<String>,
+) -> Result<Arc<ClientConfig>> {
+    client_config_with(store, expected, provider(), &[MESH_H2_ALPN, MESH_ALPN])
 }
 
 fn client_config_with(
     store: &Arc<CertStore>,
     expected: Vec<String>,
     provider: Arc<CryptoProvider>,
+    alpn: &[&[u8]],
 ) -> Result<Arc<ClientConfig>> {
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -384,19 +398,30 @@ fn client_config_with(
             expected,
         }))
         .with_client_cert_resolver(Arc::new(Resolver(store.clone())));
-    cfg.alpn_protocols = vec![MESH_ALPN.to_vec()];
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(Arc::new(cfg))
 }
 
-/// TLS 1.3 server config for the inbound listener; client certificates are mandatory.
+/// TLS 1.3 server config for mesh mTLS with [`MESH_ALPN`] only, as egress
+/// listeners use; client certificates are mandatory.
 pub fn server_config(store: &Arc<CertStore>) -> Result<Arc<ServerConfig>> {
+    server_config_with(store, &[MESH_ALPN])
+}
+
+/// As [`server_config`], also accepting HTTP/2 between proxies: the inbound
+/// listener's config. rustls picks the first of these that the client offers.
+pub fn inbound_server_config(store: &Arc<CertStore>) -> Result<Arc<ServerConfig>> {
+    server_config_with(store, &[MESH_H2_ALPN, MESH_ALPN])
+}
+
+fn server_config_with(store: &Arc<CertStore>, alpn: &[&[u8]]) -> Result<Arc<ServerConfig>> {
     let mut cfg = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(SpiffeClientVerifier {
             store: store.clone(),
         }))
         .with_cert_resolver(Arc::new(Resolver(store.clone())));
-    cfg.alpn_protocols = vec![MESH_ALPN.to_vec()];
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(Arc::new(cfg))
 }
 
@@ -497,7 +522,7 @@ mod tests {
                 "X25519MLKEM768",
             ),
             (
-                client_config_with(&client, vec![api.into()], classical).unwrap(),
+                client_config_with(&client, vec![api.into()], classical, &[MESH_ALPN]).unwrap(),
                 "X25519",
             ),
         ];
@@ -512,6 +537,46 @@ mod tests {
                     server_group: group,
                 }
             );
+        }
+    }
+
+    /// Part of scenarios: A server proxy without HTTP/2 gets HTTP/1.1, and A
+    /// client proxy without HTTP/2 is still served
+    #[tokio::test]
+    async fn http2_between_proxies_is_negotiated_only_when_both_offer_it() {
+        let ca = Ca::generate("cluster.local").unwrap();
+        let (client, server) = (workload(&ca, "web"), workload(&ca, "api"));
+        let api = || vec!["spiffe://cluster.local/ns/default/sa/api".to_owned()];
+        let negotiated = |cfg: Arc<ClientConfig>, srv: Arc<ServerConfig>| async move {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let accept =
+                tokio::spawn(async move { tokio_rustls::TlsAcceptor::from(srv).accept(b).await });
+            let c = tokio_rustls::TlsConnector::from(cfg)
+                .connect(ServerName::try_from("mesh").unwrap(), a)
+                .await
+                .unwrap();
+            let s = accept.await.unwrap().unwrap();
+            let (cp, sp) = (c.get_ref().1.alpn_protocol(), s.get_ref().1.alpn_protocol());
+            assert_eq!(cp, sp);
+            cp.map(<[u8]>::to_vec)
+        };
+        let both = http_client_config(&client, api()).unwrap();
+        let mesh_only = client_config(&client, api()).unwrap();
+        let cases = [
+            (
+                both.clone(),
+                inbound_server_config(&server).unwrap(),
+                MESH_H2_ALPN,
+            ),
+            (both, server_config(&server).unwrap(), MESH_ALPN),
+            (
+                mesh_only,
+                inbound_server_config(&server).unwrap(),
+                MESH_ALPN,
+            ),
+        ];
+        for (cfg, srv, want) in cases {
+            assert_eq!(negotiated(cfg, srv).await.as_deref(), Some(want));
         }
     }
 
