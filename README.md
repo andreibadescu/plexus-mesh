@@ -70,6 +70,11 @@ Label a namespace and its pods get a sidecar that gives them:
 - **Proxy scoping** (`ProxyScope`): a sidecar can get only the services and
   external hosts its workload calls, so its config, and the updates it
   receives, no longer grow with the whole mesh.
+- **Ambient mode** on nodes running the [plexus](https://github.com/andreibadescu/plexus)
+  CNI: pods of a labelled namespace get no sidecar. One node proxy per node
+  carries their TCP connections with mTLS under each pod's own identity, the
+  pod's mTLS mode and access policies, and the client's address on both
+  sides.
 
 ```text
  clients ── HTTP or HTTPS ──► plexus-proxy gateway ── mTLS ──► sidecars
@@ -82,7 +87,7 @@ Label a namespace and its pods get a sidecar that gives them:
 
 | Component | Role |
 | --- | --- |
-| [`plexus-proxy`](crates/plexus-proxy) | Sidecar and gateway proxy, and `init-iptables` |
+| [`plexus-proxy`](crates/plexus-proxy) | Sidecar and gateway proxy, `init-iptables`, the ambient `node` proxy and `ambient-wait` |
 | [`plexus-control`](crates/plexus-control) | Control plane: `local` (YAML file) or `kubernetes` mode, CA, injector |
 | [`plexus-api`](crates/plexus-api) | Protobuf contract: `Discovery.Stream` and `Certificates.Sign` |
 | [`plexus-identity`](crates/plexus-identity) | SPIFFE IDs, CA, rustls verifiers |
@@ -113,8 +118,9 @@ plexus_tcp_connections_total{listener="inbound",mtls="true",peer_identity="spiff
 
 ## Install on Kubernetes
 
-Needs Kubernetes 1.29 or later (native sidecars). Build and load the images
-(`deploy/Dockerfile`, targets `proxy`, `control` and `echo`), then:
+Needs Kubernetes 1.29 or later (native sidecars), and 1.32 for ambient mode.
+Build and load the images (`deploy/Dockerfile`, targets `proxy`, `control` and
+`echo`), then:
 
 ```sh
 kubectl apply -f deploy/crds.yaml
@@ -414,6 +420,44 @@ which a STRICT server refuses, or, with the `REGISTRY_ONLY` outbound policy, it
 is closed and counted in `plexus_outbound_blocked_total`. Adding or changing a
 scope reaches running sidecars like any other config change.
 
+### Ambient mode
+
+On nodes running the plexus CNI, with Kubernetes 1.32 or later, a pod can do
+without a sidecar. Deploy the node proxies, then label a namespace:
+
+```sh
+kubectl apply -f deploy/plexus-node.yaml
+kubectl label namespace shop plexus-dataplane=ambient
+```
+
+New pods in that namespace get the label `plexus.dev/dataplane: ambient` and
+an init container, `plexus-ambient-wait`, that holds their containers until
+the node proxy of their node serves them, so they never run uncaptured. Pods
+annotated `plexus.dev/inject: "false"`, on the host network or in a namespace
+also labelled `plexus-injection=enabled` are left alone; existing pods change
+when they are recreated.
+
+The node proxy (`plexus-proxy node`, the DaemonSet `plexus-system/plexus-node`)
+installs the nftables table `ip plexus_mesh` on its node: TCP connections from
+and to the node's ambient pods go to it with TPROXY, after kube-proxy's DNAT,
+so it sees pod addresses. It carries them at L4 like a sidecar's TCP
+listeners, with the pod's identity and config: mTLS to meshed destinations
+(sidecars and other nodes' ambient pods), the pod's mTLS mode and access
+policies for incoming connections, and no TLS between two ambient pods of one
+node. Every connection keeps the client's address, so applications, network
+policies and logs see the same addresses as without the mesh. Ambient pods are
+meshed endpoints for everyone else. They get no L7: no HTTP routes, retries,
+request rules or JWT checks; rules with request fields fail closed at the node
+proxy, as on egress tunnels.
+
+The table stays in place when the node proxy stops, so ambient pods' new
+connections fail instead of leaving in plaintext until it is back, and pods
+created meanwhile wait in their init container. To take a namespace out of
+ambient mode, remove its label and recreate its pods; the table then holds no
+addresses. `/config_dump` on the node proxy's admin port lists its workloads.
+When a pod leaves the node, the node proxy closes its connections, counted in
+`plexus_node_retired_connections_total`.
+
 ### Ports
 
 | Port | Where | Purpose |
@@ -428,6 +472,9 @@ scope reaches running sidecars like any other config change.
 | 15017 | control plane | Injection webhook (Service port 443) |
 | 8080, 8443 | ingress gateway | `Gateway` listeners in `deploy/plexus-ingress.yaml` (any port from 1024) |
 | 15443 | egress gateway | `EGRESS` listener in `deploy/plexus-egress.yaml` (mTLS from sidecars) |
+| 15001, 15006 | node proxy, host network | Transparent listeners for connections from and to ambient pods |
+| 15000 | node proxy, node's localhost | Admin: `/ready`, `/config_dump`, `/stats/prometheus` |
+| 169.254.7.127:15008 | from ambient pods | What `plexus-ambient-wait` asks; only the node proxy answers it |
 
 On a gateway pod, the admin and health ports are the same as on a sidecar, and
 there are no capture ports.
@@ -516,12 +563,26 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
 - A `ProxyScope` limits what a sidecar's config holds, not who may call a
   service: with `ALLOW_ANY`, a workload's traffic to a service outside its
   scope still leaves as pass-through. Use `AccessPolicy` to refuse callers.
-- A node proxy (ambient mode, in progress) authenticates as the service
-  account `plexus-node` of the root namespace with a token bound to its node,
-  and may obtain the certificates and configs of that node's ambient pods
-  only, with each pod's own identity: the trust a node already has over its
-  pods. It checks access policies per connection; rules with request fields
-  fail closed there, as on egress tunnels.
+- A node proxy authenticates as the service account `plexus-node` of the root
+  namespace with a token bound to its pod. The control plane takes its node
+  from TokenReview (`authentication.kubernetes.io/node-name`, Kubernetes
+  1.32), and lets it obtain the certificates and configs of that node's
+  ambient pods only, with each pod's own identity: the trust a node already
+  has over its pods. It gets nothing for itself. It runs on the host network
+  as root with `NET_ADMIN` only; Trivy's KSV-0009 (host network) is accepted
+  in [.trivyignore](.trivyignore) for it. It checks access policies per
+  connection; rules with request fields fail closed there.
+- Between two ambient pods of one node, the node proxy knows the client by its
+  address. Its capture drops packets that carry an ambient pod's address but
+  do not come from that pod's interface, from another pod or from the network,
+  and plexus with network policy on drops them earlier, so no pod can connect
+  as another.
+- The node and host-network pods reach ambient pods, and ambient pods reach
+  the node, without the node proxy: their packets never pass the node's
+  prerouting. Kubelet probes work that way. The node is trusted with its pods
+  anyway; keep untrusted workloads off the host network.
+- Ambient capture covers IPv4 TCP; UDP from ambient pods, such as DNS, is not
+  captured.
 - Config versions are the first 128 bits of the SHA-256 digest of the encoded
   config, so two configs never share a version in practice.
 - The control plane may update only the `plexus-sidecar-injector` webhook
@@ -548,7 +609,7 @@ scripts/dev --net cargo deny fetch db         # advisory database for ./check se
 | Ordinary change (lint, build, unit and integration tests, OpenSpec) | `scripts/dev ./check` |
 | Dependencies (adds `cargo deny`, Trivy source scan) | `scripts/dev ./check security` |
 | Focused tests | `scripts/dev cargo test -p plexus-e2e -- route_` |
-| Kubernetes end to end (disposable Lima VM, about 10 minutes) | `test/kind/run.sh` |
+| Kubernetes end to end (disposable Lima VM, about 15 minutes) | `test/kind/run.sh` |
 | Regenerate CRDs | `scripts/dev sh -c 'cargo run -q -p plexus-control -- crds > deploy/crds.yaml'` |
 
 Dependencies resolve with a publish-time cut-off of at least 7 days. To update
@@ -565,7 +626,10 @@ pin them with `cargo update -p NAME --precise VERSION`.
 `test/kind/run.sh` builds the images in the Colima profile, then creates a Lima
 VM with `--mount-none` and copies in only the image archive and test files. It
 runs kind v0.33.0 with Kubernetes v1.36.4 (both pinned by checksum) and deletes the
-VM and the archive at the end.
+VM and the archive at the end. The cluster has two nodes and the plexus CNI,
+built from a pinned commit of `../plexus` (or `PLEXUS_CNI_REPO`) with
+[`test/kind/plexus.Dockerfile`](test/kind/plexus.Dockerfile); that repository
+is only read with `git archive`.
 
 Planned work follows [AGENTS.md](AGENTS.md): one OpenSpec change, an
 independent review, then `./flow NAME ready SHA`.
@@ -581,7 +645,7 @@ independent review, then `./flow NAME ready SHA`.
 | Ingress gateway (done) | `Gateway` listeners for HTTP and HTTPS, edge token and request checks, token hardening, connection limits |
 | Egress gateway (done) | `ExternalService`, `EGRESS` gateway listeners, host conditions, registry-only outbound policy, gateway request timeout |
 | Efficiency (done) | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
-| Ambient (in progress) | Node-level L4 proxy integrated with the plexus CNI: the node proxy and its control plane side are built ([ambient-node-proxy](openspec/changes/archive/2026-12-15-ambient-node-proxy/proposal.md)); capture on plexus nodes, the DaemonSet and the kind check are in progress ([ambient-capture](openspec/changes/ambient-capture/proposal.md)) |
+| Ambient (done) | Node-level L4 proxy for pods without a sidecar on plexus CNI nodes: the node proxy and its control plane side ([ambient-node-proxy](openspec/changes/archive/2026-12-15-ambient-node-proxy/proposal.md)), capture, the DaemonSet, ambient pods in Kubernetes and the kind check on plexus ([ambient-capture](openspec/changes/ambient-capture/proposal.md)) |
 
 ## License
 

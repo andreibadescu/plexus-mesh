@@ -7,6 +7,18 @@ kind: Namespace
 metadata: { name: ambient, labels: { plexus-dataplane: ambient } }
 ---
 apiVersion: v1
+kind: ServiceAccount
+metadata: { name: amb-client, namespace: ambient }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: amb-local, namespace: ambient }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: amb-remote, namespace: ambient }
+---
+apiVersion: v1
 kind: Pod
 metadata: { name: amb-client, namespace: ambient, labels: { app: amb-client } }
 spec:
@@ -28,10 +40,6 @@ spec:
       args: [serve, --addr, "0.0.0.0:8080", --name, amb-client]
       ports: [{ name: http, containerPort: 8080 }]
       readinessProbe: { httpGet: { path: /, port: http }, periodSeconds: 2 }
----
-apiVersion: v1
-kind: ServiceAccount
-metadata: { name: amb-client, namespace: ambient }
 ---
 apiVersion: v1
 kind: Service
@@ -64,10 +72,6 @@ spec:
       readinessProbe: { httpGet: { path: /, port: http }, periodSeconds: 2 }
 ---
 apiVersion: v1
-kind: ServiceAccount
-metadata: { name: amb-local, namespace: ambient }
----
-apiVersion: v1
 kind: Service
 metadata: { name: amb-local, namespace: ambient }
 spec:
@@ -96,10 +100,6 @@ spec:
       args: [serve, --addr, "0.0.0.0:8080", --name, amb-remote]
       ports: [{ name: http, containerPort: 8080 }]
       readinessProbe: { httpGet: { path: /, port: http }, periodSeconds: 2 }
----
-apiVersion: v1
-kind: ServiceAccount
-metadata: { name: amb-remote, namespace: ambient }
 ---
 apiVersion: v1
 kind: Service

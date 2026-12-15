@@ -717,7 +717,8 @@ node_stats() {
 node_count() {
     node=$1
     shift
-    lines=$(node_stats "${node}" | grep '^plexus_tcp_connections_total')
+    all=$(node_stats "${node}")
+    lines=$(echo "${all}" | grep '^plexus_tcp_connections_total' || true)
     for p in "$@"; do
         lines=$(echo "${lines}" | grep -F -- "${p}" || true)
     done
