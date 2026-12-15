@@ -83,18 +83,42 @@ pub fn is_ready(pod: &Pod) -> bool {
 pub const DATAPLANE_LABEL: &str = "plexus.dev/dataplane";
 pub const AMBIENT: &str = "ambient";
 
-/// A pod whose traffic its node proxy carries: labelled ambient, without a
-/// sidecar, not on the host network, with an address and not finished.
-/// Readiness does not matter: a pod that is starting or shutting down still
-/// needs its traffic carried, and leaving the list would remove its capture.
+/// A pod whose traffic its node proxy carries: labelled ambient, with the
+/// wait container, without a sidecar, not on the host network, with IPv4
+/// addresses only and not finished.
+///
+/// The wait container shows that the pod was admitted as ambient: init
+/// containers cannot be added later, so a pod labelled after admission, or
+/// created with the label where the ambient webhook does not run, never
+/// starts uncaptured. Capture is IPv4 only, so a pod with an IPv6 address
+/// is not served and stays in its wait container. Readiness does not
+/// matter: a pod that is starting or shutting down still needs its traffic
+/// carried, and leaving the list would remove its capture.
 pub fn is_ambient(pod: &Pod) -> bool {
     let status = pod.status.as_ref();
+    let waits = pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.init_containers.as_ref())
+        .is_some_and(|c| {
+            c.iter()
+                .any(|c| c.name == crate::inject::AMBIENT_WAIT_CONTAINER)
+        });
+    let ipv4_only = status.is_some_and(|s| {
+        s.pod_ip
+            .iter()
+            .map(String::as_str)
+            .chain(s.pod_ips.iter().flatten().map(|ip| ip.ip.as_str()))
+            .all(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+    });
     pod.labels().get(DATAPLANE_LABEL).map(String::as_str) == Some(AMBIENT)
+        && waits
         && !has_sidecar(pod)
         && !crate::inject::host_network(pod)
         && status
             .and_then(|s| s.pod_ip.as_deref())
             .is_some_and(|ip| !ip.is_empty())
+        && ipv4_only
         && !matches!(
             status.and_then(|s| s.phase.as_deref()),
             Some("Succeeded" | "Failed")
@@ -630,12 +654,15 @@ mod tests {
         assert_eq!(jwt.spec.issuers[0].jwks, r#"{"keys":[]}"#);
     }
 
-    /// An ambient-labelled pod on `node` with `status` merged in.
+    /// An ambient pod, as the webhook admitted it, on `node` with `extra`
+    /// merged in.
     fn ambient_pod(name: &str, node: &str, ip: &str, extra: serde_json::Value) -> Arc<Pod> {
         let mut pod = serde_json::json!({
             "metadata": { "name": name, "namespace": "shop",
                           "labels": { "app": name, DATAPLANE_LABEL: AMBIENT } },
-            "spec": { "serviceAccountName": name, "nodeName": node, "containers": [{ "name": "app" }] },
+            "spec": { "serviceAccountName": name, "nodeName": node,
+                      "initContainers": [{ "name": crate::inject::AMBIENT_WAIT_CONTAINER }],
+                      "containers": [{ "name": "app" }] },
             "status": { "podIP": ip, "phase": "Running",
                         "conditions": [{ "type": "Ready", "status": "True" }] }
         });
@@ -756,5 +783,65 @@ mod tests {
         let mesh = build_mesh(&MeshSettings::default(), &objects);
         assert_eq!(ambient_names(&mesh, "node-a"), ["starting-1", "stopping-1"]);
         assert!(mesh.workloads.iter().all(|w| !w.ready));
+    }
+
+    /// Scenario: A pod labelled ambient without the wait container is not ambient
+    #[test]
+    fn a_pod_labelled_ambient_without_the_wait_container_is_not_ambient() {
+        let objects = Objects {
+            pods: vec![
+                ambient_pod("admitted-1", "node-a", "10.244.0.12", serde_json::json!({})),
+                // Labelled after admission: its own init container only.
+                ambient_pod(
+                    "relabelled-1",
+                    "node-a",
+                    "10.244.0.13",
+                    serde_json::json!({ "spec": { "initContainers": [{ "name": "migrate" }] } }),
+                ),
+                // Created with the label where the ambient webhook did not run.
+                ambient_pod(
+                    "unadmitted-1",
+                    "node-a",
+                    "10.244.0.14",
+                    serde_json::json!({ "spec": { "initContainers": null } }),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        assert_eq!(ambient_names(&mesh, "node-a"), ["admitted-1"]);
+        let names: Vec<_> = mesh.workloads.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["admitted-1"], "the others are ordinary pods");
+    }
+
+    /// Scenario: Ambient pods with an IPv6 address are not served
+    #[test]
+    fn ambient_pods_with_an_ipv6_address_are_not_served() {
+        let objects = Objects {
+            pods: vec![
+                ambient_pod(
+                    "v4-1",
+                    "node-a",
+                    "10.244.0.15",
+                    serde_json::json!({ "status": { "podIPs": [{ "ip": "10.244.0.15" }] } }),
+                ),
+                ambient_pod(
+                    "dual-1",
+                    "node-a",
+                    "10.244.0.16",
+                    serde_json::json!({ "status": { "podIPs": [{ "ip": "10.244.0.16" }, { "ip": "fd00:10:244::16" }] } }),
+                ),
+                ambient_pod(
+                    "v6-1",
+                    "node-a",
+                    "fd00:10:244::17",
+                    serde_json::json!({ "status": { "podIPs": [{ "ip": "fd00:10:244::17" }] } }),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        assert_eq!(ambient_names(&mesh, "node-a"), ["v4-1"]);
+        assert_eq!(mesh.workloads.len(), 1, "the others are not workloads");
     }
 }

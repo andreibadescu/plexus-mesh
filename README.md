@@ -435,7 +435,11 @@ an init container, `plexus-ambient-wait`, that holds their containers until
 the node proxy of their node serves them, so they never run uncaptured. Pods
 annotated `plexus.dev/inject: "false"`, on the host network or in a namespace
 also labelled `plexus-injection=enabled` are left alone; existing pods change
-when they are recreated.
+when they are recreated. A pod is ambient only with both the label and the
+wait container, which a pod cannot gain after it is created: labelling a
+running pod, or creating a labelled pod in a namespace without
+`plexus-dataplane=ambient`, leaves it an ordinary pod. Recreate it in an
+ambient namespace instead.
 
 The node proxy (`plexus-proxy node`, the DaemonSet `plexus-system/plexus-node`)
 installs the nftables table `ip plexus_mesh` on its node: TCP connections from
@@ -448,7 +452,9 @@ node. Every connection keeps the client's address, so applications, network
 policies and logs see the same addresses as without the mesh. Ambient pods are
 meshed endpoints for everyone else. They get no L7: no HTTP routes, retries,
 request rules or JWT checks; rules with request fields fail closed at the node
-proxy, as on egress tunnels.
+proxy, as on egress tunnels. Connections from pods or the network to the
+node proxy's ports on the node's addresses are dropped; connections between
+other pods on the same port numbers pass.
 
 The table stays in place when the node proxy stops, so ambient pods' new
 connections fail instead of leaving in plaintext until it is back, and pods
@@ -569,20 +575,29 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   1.32), and lets it obtain the certificates and configs of that node's
   ambient pods only, with each pod's own identity: the trust a node already
   has over its pods. It gets nothing for itself. It runs on the host network
-  as root with `NET_ADMIN` only; Trivy's KSV-0009 (host network) is accepted
-  in [.trivyignore](.trivyignore) for it. It checks access policies per
-  connection; rules with request fields fail closed there.
+  as root with `NET_ADMIN` only, no privilege escalation and a read-only root
+  file system. It cannot run as another uid: the container runtime clears the
+  added capabilities of a non-root process at exec, because Kubernetes sets
+  no ambient capabilities. Trivy's KSV-0009 (host network) is accepted in
+  [.trivyignore](.trivyignore) for it. Trivy does not honour inline ignores
+  in Kubernetes manifests, so the entry applies to the whole repository, and
+  a test fails if any other manifest uses the host network. It checks access
+  policies per connection; rules with request fields fail closed there.
 - Between two ambient pods of one node, the node proxy knows the client by its
-  address. Its capture drops packets that carry an ambient pod's address but
-  do not come from that pod's interface, from another pod or from the network,
-  and plexus with network policy on drops them earlier, so no pod can connect
-  as another.
+  address. Its capture first drops packets that carry an ambient pod's
+  address but do not come from that pod's interface, from another pod or from
+  the network, before any other rule, including those for the node proxy's
+  own ports; plexus with network policy on drops them earlier. So no pod can
+  connect as another, or reach the node proxy as another.
 - The node and host-network pods reach ambient pods, and ambient pods reach
   the node, without the node proxy: their packets never pass the node's
   prerouting. Kubelet probes work that way. The node is trusted with its pods
   anyway; keep untrusted workloads off the host network.
-- Ambient capture covers IPv4 TCP; UDP from ambient pods, such as DNS, is not
-  captured.
+- Ambient capture covers IPv4 TCP only. UDP from and to ambient pods, such as
+  DNS or QUIC, is not captured: it travels as without the mesh, with no mTLS
+  or access policies; use network policy for it. plexus has no IPv6 yet; a
+  pod with an IPv6 address is not ambient, so its wait container never
+  completes and it does not start, instead of sending IPv6 outside the mesh.
 - Config versions are the first 128 bits of the SHA-256 digest of the encoded
   config, so two configs never share a version in practice.
 - The control plane may update only the `plexus-sidecar-injector` webhook

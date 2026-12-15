@@ -34,12 +34,16 @@ impl Default for NodeCapture {
 }
 
 impl NodeCapture {
-    /// `nft -f` input that replaces the table in one transaction: packets of
-    /// the node proxy's own sockets go to it, packets claiming an ambient
-    /// pod's address from anywhere but its interface are dropped, the node's
-    /// own addresses are left alone, then connections from and to ambient
-    /// pods go to the outbound and inbound listeners. When no node proxy
-    /// listens, `tproxy` does not match and the next rule drops the packet.
+    /// `nft -f` input that replaces the table in one transaction: packets
+    /// claiming an ambient pod's address from anywhere but its interface are
+    /// dropped first, packets of the node proxy's connected sockets go to it,
+    /// connections to its listener ports on the node's addresses are
+    /// dropped, the node's own addresses are left alone, then connections
+    /// from and to ambient pods go to the outbound and inbound listeners.
+    /// `socket wildcard 0` keeps the socket rule off the listeners, which
+    /// are bound to `0.0.0.0` and would match any packet to their ports.
+    /// When no node proxy listens, `tproxy` does not match and the next rule
+    /// drops the packet.
     pub fn rules(&self, addresses: &[IpAddr]) -> String {
         let (out, inb) = (self.outbound_port, self.inbound_port);
         let mut elements: Vec<String> = addresses
@@ -65,9 +69,9 @@ impl NodeCapture {
              \t}}\n\
              \tchain prerouting {{\n\
              \t\ttype filter hook prerouting priority dstnat + 10; policy accept;\n\
-             \t\tmeta l4proto tcp socket transparent 1 {to_proxy} accept\n\
              \t\tip saddr @ambient fib saddr . iif oif missing counter drop comment \"spoofed ambient source\"\n\
-             \t\tmeta l4proto tcp fib daddr type local tcp dport {{ {out}, {inb} }} counter drop\n\
+             \t\tmeta l4proto tcp socket transparent 1 socket wildcard 0 {to_proxy} accept\n\
+             \t\tmeta l4proto tcp fib daddr type local tcp dport {{ {out}, {inb} }} counter drop comment \"node proxy port\"\n\
              \t\tmeta l4proto tcp fib daddr type local accept\n\
              \t\tmeta l4proto tcp ip saddr @ambient tproxy to :{out} {to_proxy} accept\n\
              \t\tmeta l4proto tcp ip saddr @ambient counter drop comment \"no outbound listener\"\n\
@@ -186,9 +190,9 @@ mod tests {
             chain,
             [
                 "type filter hook prerouting priority dstnat + 10; policy accept;",
-                "meta l4proto tcp socket transparent 1 meta mark set meta mark | 0x00100000 accept",
                 "ip saddr @ambient fib saddr . iif oif missing counter drop comment \"spoofed ambient source\"",
-                "meta l4proto tcp fib daddr type local tcp dport { 15001, 15006 } counter drop",
+                "meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set meta mark | 0x00100000 accept",
+                "meta l4proto tcp fib daddr type local tcp dport { 15001, 15006 } counter drop comment \"node proxy port\"",
                 "meta l4proto tcp fib daddr type local accept",
                 "meta l4proto tcp ip saddr @ambient tproxy to :15001 meta mark set meta mark | 0x00100000 accept",
                 "meta l4proto tcp ip saddr @ambient counter drop comment \"no outbound listener\"",
@@ -198,5 +202,36 @@ mod tests {
         );
         let empty = c.rules(&[]);
         assert!(!empty.contains("elements"), "an empty set captures nothing");
+    }
+
+    /// Scenario: The capture drops spoofed sources first
+    #[test]
+    fn the_capture_drops_spoofed_sources_first() {
+        let rules = NodeCapture::default().rules(&["10.244.1.5".parse().unwrap()]);
+        let chain: Vec<&str> = rules
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| !l.starts_with("type filter hook prerouting"))
+            .skip(1)
+            .take_while(|l| *l != "}")
+            .collect();
+        assert!(
+            chain[0].contains("spoofed ambient source"),
+            "no rule may accept a packet before the source check: {chain:?}"
+        );
+        let socket: Vec<&&str> = chain.iter().filter(|l| l.contains("socket")).collect();
+        assert_eq!(socket.len(), 1, "{chain:?}");
+        assert!(
+            socket[0].contains("socket transparent 1 socket wildcard 0"),
+            "the socket rule must not match the wildcard listeners: {}",
+            socket[0]
+        );
+        // The listener ports on the node's addresses are dropped before the
+        // node's addresses are accepted.
+        let port = chain.iter().position(|l| l.contains("node proxy port"));
+        let local = chain
+            .iter()
+            .position(|l| *l == "meta l4proto tcp fib daddr type local accept");
+        assert!(port.is_some() && port < local, "{chain:?}");
     }
 }

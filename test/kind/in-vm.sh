@@ -828,14 +828,21 @@ spoofer_netns() {
         --template '{{range .info.runtimeSpec.linux.namespaces}}{{if eq .type "network"}}{{.path}}{{end}}{{end}}' "${sandbox}"
 }
 
-spoof_counter() {
-    nft_table "${cp_node}" | awk '/spoofed ambient source/ { for (i = 1; i < NF; i++) if ($i == "packets") print $(i + 1) }'
+# rule_counter COMMENT: the packets counted by the control-plane node's
+# capture rule with that comment.
+rule_counter() {
+    nft_table "${cp_node}" | awk -v c="\"$1\"" 'index($0, c) { for (i = 1; i < NF; i++) if ($i == "packets") print $(i + 1) }'
 }
 
-# spoof NETNS: call amb-local from amb-client's address inside the spoofer.
+spoof_counter() {
+    rule_counter 'spoofed ambient source'
+}
+
+# spoof NETNS [PORT]: call amb-local (on port 8080, or PORT) from amb-client's
+# address inside the spoofer.
 spoof() {
     docker exec "${cp_node}" nsenter --net="$1" /usr/local/bin/plexus-echo peer --bind "${client_ip}" \
-        --connect "${local_ip}:8080" http://amb-local.ambient:8080/ --timeout 5 2>/dev/null || echo error
+        --connect "${local_ip}:${2:-8080}" http://amb-local.ambient:8080/ --timeout 5 2>/dev/null || echo error
 }
 
 agent_policy() {
@@ -845,7 +852,10 @@ agent_policy() {
         echo '  the plexus agents did not roll out'
 }
 
+# Also sets spoof_port_ok: spoofed packets to amb-local's port 15006, which
+# the node proxy's inbound listener would match, are dropped as spoofed.
 ambient_spoof() {
+    spoof_port_ok=0
     id='spiffe://cluster.local/ns/ambient/sa/amb-client'
     client_ip=$(pod_ip ambient amb-client)
     local_ip=$(pod_ip ambient amb-local)
@@ -860,7 +870,11 @@ ambient_spoof() {
     counter_before=$(spoof_counter)
     without_policy=$(spoof "${netns}")
     counter_after=$(spoof_counter)
+    to_port=$(spoof "${netns}" 15006)
+    port_after=$(spoof_counter)
     agent_policy true
+    echo "  spoofer with amb-client's address -> amb-local:15006, policy off: ${to_port}; spoofed-source drops: ${counter_after:-?} -> ${port_after:-?}"
+    [ "${to_port}" = error ] && [ "${port_after:-0}" -gt "${counter_after:-0}" ] && spoof_port_ok=1
     local_after=$(node_count "${cp_node}" 'listener="outbound"' 'mtls="local"' "${id}")
     docker exec "${cp_node}" nsenter --net="${netns}" ip addr del "${client_ip}/32" dev eth0 || true
     genuine=$(amb amb-client peer http://amb-local.ambient:8080/)
@@ -871,6 +885,34 @@ ambient_spoof() {
     [ "${with_policy}" = error ] && [ "${without_policy}" = error ] &&
         [ "${counter_after:-0}" -gt "${counter_before:-0}" ] &&
         [ "${local_after}" -eq "${local_before}" ] && [ "${genuine}" = "200 ${client_ip}" ]
+}
+
+node_unknown() {
+    node_stats "$1" | awk '/^plexus_node_unknown_connections_total/ { n += $2 } END { print n + 0 }'
+}
+
+# The spoofer, not ambient, calls its node's address on the node proxy's
+# outbound port.
+node_proxy_port() {
+    cp_ip=$(kubectl get node "${cp_node}" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+    dropped_before=$(rule_counter 'node proxy port')
+    unknown_before=$(node_unknown "${cp_node}")
+    out=$(kubectl -n outside exec spoofer -c app -- /plexus-echo peer "http://${cp_ip}:15001/" --timeout 5 2>/dev/null ||
+        echo error)
+    dropped_after=$(rule_counter 'node proxy port')
+    unknown_after=$(node_unknown "${cp_node}")
+    echo "  spoofer -> ${cp_node} (${cp_ip}):15001: ${out}; capture's node proxy port drops: ${dropped_before:-?} -> ${dropped_after:-?}; unknown connections at the node proxy: ${unknown_before} -> ${unknown_after}"
+    [ "${out}" = error ] && [ "${dropped_after:-0}" -gt "${dropped_before:-0}" ] &&
+        [ "${unknown_after}" -eq "${unknown_before}" ]
+}
+
+# The outsider calls the spoofer's transit container on port 15001; the
+# spoofer's node has a node proxy listening on that port.
+transit_port() {
+    spoofer_ip=$(pod_ip outside spoofer)
+    out=$(tally outside outsider "http://${spoofer_ip}:15001/" --count 3)
+    echo "  outsider -> spoofer (${spoofer_ip}):15001 on ${cp_node}: ${out}"
+    [ "${out}" = "3 200 transit" ]
 }
 
 # Removes the node proxies, checks that ambient pods fail closed and that a new
@@ -945,6 +987,9 @@ check 'Ambient pods on two nodes in kind' ambient_two_nodes
 check 'Ambient pods on one node in kind' ambient_one_node
 check 'Plaintext to an ambient pod is refused in kind' ambient_plaintext
 check "A pod cannot connect with an ambient pod's address" ambient_spoof
+check "Spoofed packets to the node proxy's ports are dropped in kind" test "${spoof_port_ok}" = 1
+check "Pods cannot connect to the node proxy's ports in kind" node_proxy_port
+check 'Traffic to port 15001 of other pods passes ambient nodes in kind' transit_port
 without_node_proxy
 check 'Capture fails closed without the node proxy in kind' test "${closed_ok}" = 1
 check 'Ambient pods wait for their node proxy in kind' test "${wait_ok}" = 1

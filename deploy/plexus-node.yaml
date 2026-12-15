@@ -3,8 +3,11 @@
 # the TCP connections of the pods in namespaces labelled
 # plexus-dataplane=ambient. It runs in the host network namespace as root with
 # only NET_ADMIN, which it needs for its nftables table, its policy route and
-# transparent sockets. The table stays when the pod stops, so ambient pods
-# fail closed until a node proxy runs again.
+# transparent sockets. It cannot run as another uid: the container runtime
+# clears added capabilities of a non-root process at exec, since Kubernetes
+# sets no ambient capabilities. The table stays when the pod stops, so ambient
+# pods fail closed until a node proxy runs again. It is the only manifest on
+# the host network (KSV-0009 in .trivyignore; a test checks that).
 apiVersion: v1
 kind: ServiceAccount
 metadata:

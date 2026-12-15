@@ -8,7 +8,9 @@ KSV-0114 exp:2027-06-30
 
 # KSV-0009: deploy/plexus-node.yaml runs the ambient node proxy on the host
 # network: its nftables capture, policy route and transparent sockets work in
-# the node's network namespace, as a CNI agent's do. Trivy cannot scope this
-# entry to one file, so any other manifest must stay off the host network by
-# review. Added with ambient-capture, pending the owner's approval.
+# the node's network namespace, as a CNI agent's do. Trivy 0.77.0 does not
+# honour inline ignores in Kubernetes manifests and this file cannot name a
+# path, so the entry is repo-wide; the test
+# crates/plexus-control/tests/manifests.rs fails if any other YAML file in the
+# repository sets hostNetwork: true. Approved by the owner on 2026-12-15.
 KSV-0009 exp:2027-06-30
