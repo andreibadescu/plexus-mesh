@@ -1696,9 +1696,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "plexus-identity",
  "ring",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

@@ -16,6 +16,12 @@ enum Command {
         addr: std::net::SocketAddr,
         #[arg(long, env = "ECHO_NAME", default_value = "echo")]
         name: String,
+        /// Serve TLS with this PEM certificate chain (needs --tls-key).
+        #[arg(long, requires = "tls_key")]
+        tls_cert: Option<std::path::PathBuf>,
+        /// PEM private key for --tls-cert.
+        #[arg(long, requires = "tls_cert")]
+        tls_key: Option<std::path::PathBuf>,
     },
     /// Send COUNT requests to URL and print how many got each answer.
     Tally {
@@ -28,6 +34,9 @@ enum Command {
         /// Extra header as name=value; repeatable.
         #[arg(long = "header", value_parser = parse_header)]
         headers: Vec<(String, String)>,
+        /// PEM CA certificates to trust for an https URL.
+        #[arg(long)]
+        ca_pem: Option<String>,
     },
     /// Send one GET to URL and print the status and body.
     Get {
@@ -58,9 +67,23 @@ fn parse_header(s: &str) -> Result<(String, String), String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve { addr, name } => {
+        Command::Serve {
+            addr,
+            name,
+            tls_cert,
+            tls_key,
+        } => {
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            plexus_echo::serve(listener, &name, plexus_echo::Behaviour::default());
+            let behaviour = plexus_echo::Behaviour::default();
+            match (tls_cert, tls_key) {
+                (Some(cert), Some(key)) => {
+                    let tls = plexus_echo::server_tls(&std::fs::read(cert)?, &std::fs::read(key)?)?;
+                    plexus_echo::serve_tls(listener, &name, behaviour, tls);
+                }
+                _ => {
+                    plexus_echo::serve(listener, &name, behaviour);
+                }
+            }
             std::future::pending::<()>().await;
             Ok(())
         }
@@ -69,12 +92,15 @@ async fn main() -> Result<()> {
             connect,
             count,
             headers,
+            ca_pem,
         } => {
             let headers: Vec<(&str, &str)> = headers
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            for (outcome, n) in plexus_echo::tally(&url, connect, count, &headers).await? {
+            let outcomes =
+                plexus_echo::tally(&url, connect, count, &headers, ca_pem.as_deref()).await?;
+            for (outcome, n) in outcomes {
                 println!("{n} {outcome}");
             }
             Ok(())

@@ -22,6 +22,7 @@ tokens:
   - { token: other-token, namespace: demo, serviceAccount: other }
   - { token: web-token, namespace: shop, serviceAccount: web }
   - { token: ingress-token, namespace: edge, serviceAccount: ingress }
+  - { token: egress-token, namespace: egress, serviceAccount: egress }
 ";
 
 /// A free port for config-declared listeners. Ports come from a per-process

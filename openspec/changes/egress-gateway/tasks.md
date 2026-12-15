@@ -19,15 +19,15 @@
 
 - [x] 3.1 Config conversion and host conditions in access policies; unit tests
 - [x] 3.2 Host name reading from HTTP and TLS; unit tests
-- [ ] 3.3 Capture of external destinations through a gateway or directly, and
+- [x] 3.3 Capture of external destinations through a gateway or directly, and
   the registry-only policy
-- [ ] 3.4 Egress listeners: mTLS, CONNECT tunnels and policy checks
+- [x] 3.4 Egress listeners: mTLS, CONNECT tunnels and policy checks
 - [x] 3.5 Gateway request timeout and its setting
 
 ## 4. Verification and delivery
 
-- [ ] 4.1 TLS serving and TLS requests in `plexus-echo`
-- [ ] 4.2 Integration tests for every local scenario
+- [x] 4.1 TLS serving and TLS requests in `plexus-echo`
+- [x] 4.2 Integration tests for every local scenario
 - [ ] 4.3 `deploy/plexus-egress.yaml` and kind checks for egress and the
   registry-only policy
 - [ ] 4.4 README egress section, outbound policy, request timeout and security

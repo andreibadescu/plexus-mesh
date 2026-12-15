@@ -120,6 +120,30 @@ async fn respond(
 
 /// Serve HTTP/1.1 and h2c on `listener` until the task is dropped.
 pub fn serve(listener: TcpListener, name: &str, behaviour: Behaviour) -> Echo {
+    spawn_server(listener, name, behaviour, None)
+}
+
+/// Serve HTTP/1.1 over TLS with `tls` on `listener` until the task is dropped.
+pub fn serve_tls(
+    listener: TcpListener,
+    name: &str,
+    behaviour: Behaviour,
+    tls: Arc<rustls::ServerConfig>,
+) -> Echo {
+    spawn_server(
+        listener,
+        name,
+        behaviour,
+        Some(tokio_rustls::TlsAcceptor::from(tls)),
+    )
+}
+
+fn spawn_server(
+    listener: TcpListener,
+    name: &str,
+    behaviour: Behaviour,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Echo {
     let stats = Arc::new(Stats::default());
     let echo = Echo {
         addr: listener
@@ -133,19 +157,66 @@ pub fn serve(listener: TcpListener, name: &str, behaviour: Behaviour) -> Echo {
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
-            let (name, stats) = (name.clone(), stats.clone());
+            let (name, stats, tls) = (name.clone(), stats.clone(), tls.clone());
             tokio::spawn(async move {
-                let svc = service_fn(move |req| {
-                    let (name, stats) = (name.clone(), stats.clone());
-                    async move { Ok::<_, Infallible>(respond(&name, behaviour, &stats, req).await) }
-                });
-                let _ = auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
+                match tls {
+                    None => serve_io(stream, name, stats, behaviour).await,
+                    Some(acceptor) => {
+                        let accept = acceptor.accept(stream);
+                        if let Ok(Ok(io)) =
+                            tokio::time::timeout(Duration::from_secs(10), accept).await
+                        {
+                            serve_io(io, name, stats, behaviour).await;
+                        }
+                    }
+                }
             });
         }
     });
     echo
+}
+
+async fn serve_io<IO>(io: IO, name: Arc<str>, stats: Arc<Stats>, behaviour: Behaviour)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let svc = service_fn(move |req| {
+        let (name, stats) = (name.clone(), stats.clone());
+        async move { Ok::<_, Infallible>(respond(&name, behaviour, &stats, req).await) }
+    });
+    let _ = auto::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(io), svc)
+        .await;
+}
+
+/// A TLS server config from a PEM certificate chain and key.
+pub fn server_tls(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<rustls::ServerConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    let chain = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .context("parse certificate")?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem).context("parse key")?;
+    let mut cfg = rustls::ServerConfig::builder_with_provider(plexus_identity::provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// A TLS client config that trusts only the PEM certificates in `roots_pem`.
+pub fn client_tls(roots_pem: &str) -> Result<Arc<rustls::ClientConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(roots_pem.as_bytes()) {
+        roots.add(cert.context("parse CA certificate")?)?;
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_provider(plexus_identity::provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
 }
 
 /// Start an echo server on an ephemeral loopback port.
@@ -204,7 +275,41 @@ pub async fn request(
     let stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connect {addr}"))?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    send(stream, method, host, path, headers).await
+}
+
+/// One HTTP/1.1 GET over TLS to `addr`, verifying the server as `server_name`
+/// with `tls`.
+pub async fn get_tls(
+    addr: SocketAddr,
+    server_name: &str,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    tls: Arc<rustls::ClientConfig>,
+) -> Result<Reply> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect {addr}"))?;
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_owned())?;
+    let stream = tokio_rustls::TlsConnector::from(tls)
+        .connect(name, stream)
+        .await
+        .context("TLS handshake")?;
+    send(stream, http::Method::GET, host, path, headers).await
+}
+
+async fn send<IO>(
+    io: IO,
+    method: http::Method,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<Reply>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
     tokio::spawn(conn);
     let mut req = Request::builder()
         .method(method)
@@ -249,19 +354,36 @@ pub async fn target(
     Ok((authority, path, addr))
 }
 
-/// Send `count` requests to `url` (`http://host:port/path`) and count
-/// `"<status> <body>"` outcomes; connection errors count as `"error"`.
-/// `connect` overrides the address while keeping the URL's Host header.
+/// Send `count` requests to `url` (`http://host:port/path`, or `https://` with
+/// `roots_pem`, the CA certificates to trust) and count `"<status> <body>"`
+/// outcomes; connection errors count as `"error"`. `connect` overrides the
+/// address while keeping the URL's Host header and TLS server name.
 pub async fn tally(
     url: &str,
     connect: Option<SocketAddr>,
     count: u32,
     headers: &[(&str, &str)],
+    roots_pem: Option<&str>,
 ) -> Result<BTreeMap<String, u32>> {
+    let uri: http::Uri = url.parse()?;
+    let tls = match uri.scheme_str() {
+        Some("https") => {
+            let roots = roots_pem.context("https needs the CA certificates to trust")?;
+            Some((
+                uri.host().context("URL needs a host")?.to_owned(),
+                client_tls(roots)?,
+            ))
+        }
+        _ => None,
+    };
     let (authority, path, addr) = target(url, connect).await?;
     let mut out = BTreeMap::new();
     for _ in 0..count {
-        let key = match get(addr, &authority, &path, headers).await {
+        let reply = match &tls {
+            None => get(addr, &authority, &path, headers).await,
+            Some((name, cfg)) => get_tls(addr, name, &authority, &path, headers, cfg.clone()).await,
+        };
+        let key = match reply {
             Ok(r) => format!("{} {}", r.status, r.body.trim()),
             Err(_) => "error".to_owned(),
         };
