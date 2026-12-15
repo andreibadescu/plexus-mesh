@@ -43,7 +43,9 @@ For each request:
    and the original query.
 2. If JWT issuers are configured and the request has an `Authorization: Bearer`
    header, the token must verify, or the request gets 401 and counts in
-   `plexus_jwt_rejected_total{listener}`. Two `Authorization` headers also give 401.
+   `plexus_jwt_rejected_total{listener}`. Two `Authorization` headers, or a
+   `Bearer` header that is not `Bearer <token>`, also give 401. Other schemes are
+   left to the application.
 3. The access policies are evaluated with the peer identity, port, method,
    normalized path, headers and the token's `<iss>/<sub>`. A refused request gets
    403 and counts in `plexus_authz_denied_total{listener}`.

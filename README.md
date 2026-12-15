@@ -21,8 +21,10 @@ Label a namespace and its pods get a sidecar that gives them:
   Short-lived certificates from the built-in CA rotate at half life, and each
   client checks the server's identity. The mode is STRICT or PERMISSIVE.
 - **Access policies**: allow or deny callers by SPIFFE identity, namespace and port
-  (`AccessPolicy`). mTLS modes can be set per namespace or per workload
-  (`MtlsPolicy`). Revoked access also closes open connections.
+  (`AccessPolicy`), and on HTTP ports by method, path, header and JWT subject.
+  Bearer tokens are verified against trusted issuers (`JwtPolicy`). mTLS modes can
+  be set per namespace or per workload (`MtlsPolicy`). Revoked access also closes
+  open connections.
 - **HTTP/1.1 and HTTP/2 routing** by host, path and headers, with weighted traffic
   splitting between versions.
 - **Resilience**: retries, per-try and route timeouts, circuit breaking
@@ -37,7 +39,7 @@ Label a namespace and its pods get a sidecar that gives them:
 
 ```text
  plexus-control ── PXDS (gRPC, TLS) ──► plexus-proxy sidecars ◄── mTLS ──► sidecars
-   ├─ watches Services, EndpointSlices, Pods, TrafficRoute, DestinationPolicy
+   ├─ watches Services, EndpointSlices, Pods and the mesh.plexus.dev resources
    ├─ CA: signs CSRs for TokenReview-authenticated workloads
    └─ webhook: injects plexus-init (iptables) + plexus-proxy (native sidecar)
 ```
@@ -50,9 +52,9 @@ Label a namespace and its pods get a sidecar that gives them:
 | [`plexus-identity`](crates/plexus-identity) | SPIFFE IDs, CA, rustls verifiers |
 | [`plexus-echo`](crates/plexus-echo) | Test-only echo server and client |
 
-Not yet supported: Envoy xDS compatibility, gateways, multi-cluster, L7
-authorization (paths, methods, JWT), WebSockets and tracing exporters. Each change
-under [`openspec/changes/archive`](openspec/changes/archive) lists what it left out.
+Not yet supported: Envoy xDS compatibility, gateways, multi-cluster, WebSockets
+and tracing exporters. Each change under
+[`openspec/changes/archive`](openspec/changes/archive) lists what it left out.
 
 ## Try it locally
 
@@ -145,6 +147,42 @@ The mTLS mode comes from the most specific policy: workload, then namespace, the
 `plexus-system`, then `PLEXUS_MTLS_MODE`. Plaintext connections have no identity,
 so only rules without `principals` or `namespaces` can admit them.
 
+Rules can also name `methods`, `paths` and `headers`, and sources can name
+`requestPrincipals` (`<issuer>/<subject>` of a verified JWT). Paths, header values
+and principals match exactly, by prefix (`/api/*`) or by suffix (`*.css`), and
+`*` matches any value. A `JwtPolicy` lists the issuers whose bearer tokens a
+workload accepts, with their public keys as an inline JSON Web Key Set:
+
+```yaml
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: JwtPolicy
+metadata: { name: users, namespace: demo }
+spec:
+  selector: { matchLabels: { app: echo } }
+  issuers:
+    - issuer: https://issuer.example.com
+      audiences: [echo]
+      jwks: '{"keys":[{"kty":"EC","crv":"P-256","x":"...","y":"..."}]}'
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: echo-requests, namespace: demo }
+spec:
+  selector: { matchLabels: { app: echo } }
+  rules:
+    - from: [{ namespaces: [demo] }]
+      methods: [GET]
+      paths: ["/public/*"]
+    - from: [{ requestPrincipals: ["https://issuer.example.com/admin"] }]
+```
+
+When a workload has such a rule or a `JwtPolicy`, its proxy checks every request
+on its HTTP ports (named `http`, `http2` or `grpc`, or with `appProtocol`) and
+answers 403 to refused requests. A request with an invalid `Authorization: Bearer`
+token gets 401. One without a token passes unless a rule asks for a request
+principal. Elsewhere, rules with request fields fail closed: in an `ALLOW` policy
+they match nothing, and in a `DENY` policy they refuse every source they name.
+
 ### Ports
 
 | Port | Where | Purpose |
@@ -180,6 +218,11 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   excluded from capture.
 - In PERMISSIVE mode, server-first protocols wait 5 seconds for the protocol
   sniffer before being treated as plaintext.
+- On ports checked per request, paths are normalized before matching (`.` and
+  `..` segments removed, repeated slashes merged, encoded unreserved characters
+  decoded) and the application receives the normalized path. Paths with an
+  encoded `/` or `\` get 400. Tokens are forwarded to the application unchanged.
+  Key sets are inline; fetching them from a URL is not supported yet.
 - Capture is IPv4 only.
 - The control plane may update only the `plexus-sidecar-injector` webhook
   configuration, to set its caBundle. Trivy's KSV-0114 ignores `resourceNames`, so
@@ -230,7 +273,7 @@ independent review, then `./flow NAME ready SHA`.
 | MVP (done) | Proxy, control plane, CA, injection, kind end-to-end test |
 | Hardening (done) | Pod-IP mTLS, NACK retry, repeatable capture, localhost proxy list |
 | Policy (done) | `AccessPolicy` and `MtlsPolicy` with per-namespace and per-workload scope |
-| L7 policy | Path, method and header conditions, JWT authentication |
+| L7 policy (done) | Path, method and header conditions, JWT authentication |
 | Gateways | Ingress and egress gateways |
 | Efficiency | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
 | Ambient | Node-level L4 proxy integrated with the plexus CNI |

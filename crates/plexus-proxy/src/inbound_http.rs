@@ -303,13 +303,33 @@ async fn handle(state: &ProxyState, ctx: &Ctx, req: Request<Incoming>) -> Respon
     resp
 }
 
-fn bearer(v: &HeaderValue) -> Option<&str> {
-    let v = v.to_str().ok()?.trim();
-    let (scheme, token) = v.split_once(' ')?;
-    scheme
-        .eq_ignore_ascii_case("bearer")
-        .then(|| token.trim())
-        .filter(|t| !t.is_empty())
+/// What an `Authorization` header carries.
+#[derive(Debug, PartialEq, Eq)]
+enum Credential<'a> {
+    /// Another scheme, such as `Basic`; left to the application.
+    Other,
+    Bearer(&'a str),
+    /// A `Bearer` header that is not `Bearer <token>`.
+    Malformed,
+}
+
+fn credential(v: &HeaderValue) -> Credential<'_> {
+    let bytes = v.as_bytes();
+    let is_bearer = bytes
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"bearer"));
+    if !is_bearer {
+        return Credential::Other;
+    }
+    let Ok(text) = v.to_str() else {
+        return Credential::Malformed;
+    };
+    let rest = &text[6..];
+    let token = rest.trim_start_matches([' ', '\t']);
+    if token.len() == rest.len() || token.is_empty() || token.contains([' ', '\t']) {
+        return Credential::Malformed;
+    }
+    Credential::Bearer(token)
 }
 
 fn reject_token(state: &ProxyState, ctx: &Ctx, reason: &str) -> Response<Body> {
@@ -348,8 +368,12 @@ async fn check_and_forward(
             (Some(_), Some(_)) => {
                 return reject_token(state, ctx, "more than one Authorization header");
             }
-            (Some(v), None) => {
-                if let Some(token) = bearer(v) {
+            (Some(v), None) => match credential(v) {
+                Credential::Other => {}
+                Credential::Malformed => {
+                    return reject_token(state, ctx, "malformed bearer credential");
+                }
+                Credential::Bearer(token) => {
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
@@ -358,7 +382,7 @@ async fn check_and_forward(
                         Err(e) => return reject_token(state, ctx, &e.to_string()),
                     }
                 }
-            }
+            },
         }
     }
 
@@ -476,5 +500,24 @@ mod tests {
         assert_eq!(n("/a\\b"), None, "raw backslash");
         assert_eq!(n("/50%").as_deref(), Some("/50%"));
         assert_eq!(n("*").as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn bearer_credentials_are_parsed_strictly() {
+        let ok = HeaderValue::from_static("Bearer abc.def.ghi");
+        assert_eq!(credential(&ok), Credential::Bearer("abc.def.ghi"));
+        let tab = HeaderValue::from_static("bearer \tabc");
+        assert_eq!(credential(&tab), Credential::Bearer("abc"));
+        let basic = HeaderValue::from_static("Basic dXNlcjpwYXNz");
+        assert_eq!(credential(&basic), Credential::Other);
+        for v in ["Bearer", "Bearer ", "Bearerabc", "Bearer a b"] {
+            assert_eq!(
+                credential(&HeaderValue::from_static(v)),
+                Credential::Malformed,
+                "{v:?}"
+            );
+        }
+        let obs = HeaderValue::from_bytes(b"Bearer abc\xff").unwrap();
+        assert_eq!(credential(&obs), Credential::Malformed);
     }
 }

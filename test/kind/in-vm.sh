@@ -42,7 +42,8 @@ kind load image-archive images.tar --name plexus
 
 kubectl apply -f crds.yaml
 kubectl wait --for condition=established --timeout=60s \
-    crd/trafficroutes.mesh.plexus.dev crd/destinationpolicies.mesh.plexus.dev
+    crd/trafficroutes.mesh.plexus.dev crd/destinationpolicies.mesh.plexus.dev \
+    crd/accesspolicies.mesh.plexus.dev crd/mtlspolicies.mesh.plexus.dev crd/jwtpolicies.mesh.plexus.dev
 sed 's/value: permissive/value: strict/' plexus-control.yaml | kubectl apply -f -
 kubectl -n plexus-system rollout status deploy/plexus-control --timeout=180s
 i=0
@@ -193,6 +194,57 @@ passthrough() {
     [ "${out}" = "3 200 outside" ]
 }
 
+# Runs last: it replaces the echo-callers policy with request-level rules.
+request_policy() {
+    issuer=https://issuer.example.com
+    minted=$(docker run --rm plexus-echo:dev mint-jwt --issuer "${issuer}" --subject admin --audience echo)
+    jwks=$(echo "${minted}" | sed -n 1p)
+    admin=$(echo "${minted}" | sed -n 2p)
+    forged=$(docker run --rm plexus-echo:dev mint-jwt --issuer "${issuer}" --subject admin --audience echo | sed -n 2p)
+    kubectl apply -f - <<EOF || return 1
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: JwtPolicy
+metadata: { name: echo-users, namespace: demo }
+spec:
+  selector: { matchLabels: { app: echo } }
+  issuers: [{ issuer: "${issuer}", audiences: [echo], jwks: '${jwks}' }]
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: echo-callers, namespace: demo }
+spec:
+  selector: { matchLabels: { app: echo } }
+  rules:
+    - from: [{ principals: ["spiffe://cluster.local/ns/demo/sa/client"] }]
+      methods: [GET]
+      paths: ["/public/*"]
+    - from: [{ requestPrincipals: ["${issuer}/admin"] }]
+EOF
+    i=0
+    while :; do
+        out=$(tally demo client http://echo.demo:8080/private --count 10)
+        refused=$(echo "${out}" | awk '$2 == 403 { n += $1 } END { print n + 0 }')
+        [ "${refused}" -ne 10 ] || break
+        i=$((i + 1)); [ "${i}" -lt 30 ] || return 1
+        sleep 2
+    done
+    public=$(tally demo client http://echo.demo:8080/public/a --count 5)
+    private=$(tally demo client http://echo.demo:8080/private --count 5)
+    with_admin=$(tally demo client http://echo.demo:8080/private --count 5 --header "authorization=Bearer ${admin}")
+    with_forged=$(tally demo client http://echo.demo:8080/private --count 5 --header "authorization=Bearer ${forged}")
+    intruder=$(tally demo intruder http://echo.demo:8080/public/a --count 5)
+    echo "${public}" | sed 's/^/  client GET \/public\/a: /'
+    echo "${private}" | sed 's/^/  client GET \/private: /'
+    echo "${with_admin}" | sed 's/^/  client GET \/private with the admin token: /'
+    echo "${with_forged}" | sed 's/^/  client GET \/private with a forged token: /'
+    echo "${intruder}" | sed 's/^/  intruder GET \/public\/a: /'
+    summary=$(printf '%s\n' "${public}" '--' "${private}" '--' "${with_admin}" '--' \
+        "${with_forged}" '--' "${intruder}" |
+        awk 'BEGIN { i = 0 } $1 == "--" { i++; next } { n[i "," $2] += $1 } END { print n["0,200"] + 0, n["1,403"] + 0, n["2,200"] + 0, n["3,401"] + 0, n["4,403"] + 0 }')
+    echo "  expected answers: ${summary} (of 5 each)"
+    [ "${summary}" = "5 5 5 5 5" ]
+}
+
 check 'Pod in an enabled namespace is injected' injected
 check 'Pod that opts out is not injected' opted_out
 check 'Kubelet probes work in STRICT mode' probes_work
@@ -203,6 +255,7 @@ check 'Unknown captured destination passes through' passthrough
 check 'Meshed client reaches a meshed pod by IP over mTLS' pod_ip_mtls
 check 'Running init-iptables twice adds each jump once' iptables_twice
 check 'AccessPolicy refuses another meshed identity in kind' intruder_refused
+check 'Request conditions and JWT work in kind' request_policy
 
 echo "passed=${passed} failed=${failed}"
 if [ "${failed}" -ne 0 ]; then
