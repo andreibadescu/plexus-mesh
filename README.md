@@ -2,7 +2,8 @@
 
 A service mesh for Kubernetes, written in Rust. Its sidecar proxy,
 `plexus-proxy`, carries each workload's traffic: it encrypts it with mutual TLS,
-routes and balances HTTP and TCP, and enforces access policies. Its control plane,
+routes and balances HTTP and TCP, and enforces access policies. The same proxy
+runs as an ingress gateway for clients outside the mesh. Its control plane,
 `plexus-control`, watches the cluster, streams each proxy its configuration over
 PXDS (its own gRPC protocol), issues SPIFFE certificates from a built-in CA and
 injects the sidecar into labelled namespaces. It is the L4/L7 companion to the
@@ -25,6 +26,9 @@ Label a namespace and its pods get a sidecar that gives them:
   Bearer tokens are verified against trusted issuers (`JwtPolicy`). mTLS modes can
   be set per namespace or per workload (`MtlsPolicy`). Revoked access also closes
   open connections.
+- **Ingress gateways** (`Gateway`): HTTP and HTTPS listeners for clients outside
+  the mesh, routed by host and path with `TrafficRoute` rules to mesh services
+  over mTLS, with tokens and request rules checked at the edge.
 - **HTTP/1.1 and HTTP/2 routing** by host, path and headers, with weighted traffic
   splitting between versions.
 - **Resilience**: retries, per-try and route timeouts, circuit breaking
@@ -38,22 +42,24 @@ Label a namespace and its pods get a sidecar that gives them:
   retried every 5 seconds until it applies.
 
 ```text
+ clients ── HTTP or HTTPS ──► plexus-proxy gateway ── mTLS ──► sidecars
  plexus-control ── PXDS (gRPC, TLS) ──► plexus-proxy sidecars ◄── mTLS ──► sidecars
    ├─ watches Services, EndpointSlices, Pods and the mesh.plexus.dev resources
    ├─ CA: signs CSRs for TokenReview-authenticated workloads
-   └─ webhook: injects plexus-init (iptables) + plexus-proxy (native sidecar)
+   └─ webhook: injects plexus-init (iptables) + plexus-proxy (native sidecar),
+      or configures the plexus-proxy container of a gateway pod
 ```
 
 | Component | Role |
 | --- | --- |
-| [`plexus-proxy`](crates/plexus-proxy) | Sidecar proxy and `init-iptables` |
+| [`plexus-proxy`](crates/plexus-proxy) | Sidecar and gateway proxy, and `init-iptables` |
 | [`plexus-control`](crates/plexus-control) | Control plane: `local` (YAML file) or `kubernetes` mode, CA, injector |
 | [`plexus-api`](crates/plexus-api) | Protobuf contract: `Discovery.Stream` and `Certificates.Sign` |
 | [`plexus-identity`](crates/plexus-identity) | SPIFFE IDs, CA, rustls verifiers |
 | [`plexus-echo`](crates/plexus-echo) | Test-only echo server and client |
 
-Not yet supported: Envoy xDS compatibility, gateways, multi-cluster, WebSockets
-and tracing exporters. Each change under
+Not yet supported: Envoy xDS compatibility, egress gateways, multi-cluster,
+WebSockets and tracing exporters. Each change under
 [`openspec/changes/archive`](openspec/changes/archive) lists what it left out.
 
 ## Try it locally
@@ -151,7 +157,8 @@ Rules can also name `methods`, `paths` and `headers`, and sources can name
 `requestPrincipals` (`<issuer>/<subject>` of a verified JWT). Paths, header values
 and principals match exactly, by prefix (`/api/*`) or by suffix (`*.css`), and
 `*` matches any value. A `JwtPolicy` lists the issuers whose bearer tokens a
-workload accepts, with their public keys as an inline JSON Web Key Set:
+workload accepts, with their public keys as an inline JSON Web Key Set. Tokens
+must carry `exp` unless the issuer sets `allowMissingExpiry: true`:
 
 ```yaml
 apiVersion: mesh.plexus.dev/v1alpha1
@@ -183,6 +190,81 @@ token gets 401. One without a token passes unless a rule asks for a request
 principal. Elsewhere, rules with request fields fail closed: in an `ALLOW` policy
 they match nothing, and in a `DENY` policy they refuse every source they name.
 
+A token without `sub` has no request principal, so it matches no
+`requestPrincipals` entry, not even `*`. An entry that starts with a trusted
+issuer and `/` names the longest such issuer: with issuers `https://a` and
+`https://a/b`, `https://a/b/admin` matches subject `admin` of `https://a/b` only.
+
+### Ingress gateway
+
+A gateway is a pod that runs `plexus-proxy` as its own container. In a namespace
+labelled `plexus-injection=enabled`, the annotation `plexus.dev/inject: gateway`
+makes the injector configure that container (image `auto` becomes the proxy
+image) without adding capture or a sidecar.
+[`deploy/plexus-ingress.yaml`](deploy/plexus-ingress.yaml) deploys one behind a
+`LoadBalancer` Service (ports 80 and 443 to 8080 and 8443). A `Gateway` gives the
+selected gateway pods their listeners, and a `TrafficRoute` that lists the
+gateway routes requests for its `hosts`, which are then host names, to mesh
+services:
+
+```sh
+kubectl apply -f deploy/plexus-ingress.yaml
+# For HTTPS; the pod sees a Secret created later within about a minute.
+kubectl -n plexus-ingress create secret tls ingress-cert --cert tls.crt --key tls.key
+```
+
+```yaml
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: Gateway
+metadata: { name: ingress, namespace: plexus-ingress }
+spec:
+  selector: { matchLabels: { app: plexus-ingress } }
+  routeNamespaces: [shop]       # namespaces whose routes may bind; default: its own
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, hosts: [shop.example.com] }
+    - name: https
+      port: 8443
+      protocol: HTTPS
+      hosts: ["*.example.com"]
+      tls: { credentialName: ingress-cert }   # /etc/plexus/certs/ingress-cert/tls.{crt,key}
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: TrafficRoute
+metadata: { name: shop, namespace: shop }
+spec:
+  hosts: [shop.example.com]
+  gateways: [plexus-ingress/ingress]   # a route with gateways no longer applies inside the mesh
+  http:
+    - matches: [{ path: { prefix: /api } }]
+      route: [{ host: api }]
+    - route: [{ host: web }]
+```
+
+Requests for other hosts get 404. The gateway calls mesh services over mTLS with
+its own identity (`spiffe://cluster.local/ns/plexus-ingress/sa/plexus-ingress`),
+so their access policies must admit it. It keeps the Host header (or sets it to
+the URI authority of an absolute-form or HTTP/2 request), sets
+`x-forwarded-proto` and appends the client address to `x-forwarded-for`. Only
+one listener per port is used: the first Gateway in name order wins it, and the
+first route in namespace and name order wins a host.
+
+`AccessPolicy` and `JwtPolicy` objects that select the gateway pods check every
+request at their listeners, as on a port checked per request but with no peer
+identity: rules with `principals` or `namespaces` never match there. The path is
+normalized first. With a `JwtPolicy` for the issuer selecting the gateway, this
+lets anyone call `/public/*` and needs a valid token for everything else:
+
+```yaml
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: edge, namespace: plexus-ingress }
+spec:
+  selector: { matchLabels: { app: plexus-ingress } }
+  rules:
+    - paths: ["/public/*"]
+    - from: [{ requestPrincipals: ["https://issuer.example.com/*"] }]
+```
+
 ### Ports
 
 | Port | Where | Purpose |
@@ -195,6 +277,10 @@ they match nothing, and in a `DENY` policy they refuse every source they name.
 | 15014 | control plane | `/ready`, `/metrics` |
 | 15015 | control plane, localhost | `/debug/proxies` (use `kubectl port-forward`) |
 | 15017 | control plane | Injection webhook (Service port 443) |
+| 8080, 8443 | ingress gateway | `Gateway` listeners in `deploy/plexus-ingress.yaml` (any port from 1024) |
+
+On a gateway pod, the admin and health ports are the same as on a sidecar, and
+there are no capture ports.
 
 ### CA backup and recovery
 
@@ -223,6 +309,17 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   decoded) and the application receives the normalized path. Paths with an
   encoded `/` or `\` get 400. Tokens are forwarded to the application unchanged.
   Key sets are inline; fetching them from a URL is not supported yet.
+- Gateway TLS keys stay in the gateway pod: the proxy reads them from the mounted
+  Secret, and neither the control plane nor PXDS sees them. The control plane
+  needs no access to Secrets. The proxy re-reads the files at most every 5
+  seconds and keeps the previous certificate if a new one does not load. A
+  config whose credential is missing is rejected and retried until it appears.
+  Credential names are directory names, so reads stay under `/etc/plexus/certs`.
+- Gateways normalize every request path as above and answer 400 to a request
+  with more than one Host header. They append the client address to
+  `x-forwarded-for`; entries before it come from the client.
+- Service ports named `https` (or with `appProtocol: https`) are TCP: their
+  traffic is TLS that the proxy cannot read.
 - Capture is IPv4 only.
 - The control plane may update only the `plexus-sidecar-injector` webhook
   configuration, to set its caBundle. Trivy's KSV-0114 ignores `resourceNames`, so
@@ -274,7 +371,8 @@ independent review, then `./flow NAME ready SHA`.
 | Hardening (done) | Pod-IP mTLS, NACK retry, repeatable capture, localhost proxy list |
 | Policy (done) | `AccessPolicy` and `MtlsPolicy` with per-namespace and per-workload scope |
 | L7 policy (done) | Path, method and header conditions, JWT authentication |
-| Gateways | Ingress and egress gateways |
+| Ingress gateway (done) | `Gateway` listeners for HTTP and HTTPS, edge token and request checks, token hardening |
+| Egress gateway | A mesh exit point for external services |
 | Efficiency | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
 | Ambient | Node-level L4 proxy integrated with the plexus CNI |
 
