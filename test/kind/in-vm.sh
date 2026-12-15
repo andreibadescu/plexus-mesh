@@ -596,6 +596,53 @@ deltas() {
         [ "$((pushes - sent))" -eq "${joined}" ] && [ "${ok}" -eq 20 ]
 }
 
+client_clusters() {
+    pod=$(kubectl -n demo get pod -l app=client -o jsonpath='{.items[0].metadata.name}')
+    kubectl -n demo port-forward "pod/${pod}" 25000:15000 >/dev/null 2>&1 &
+    pf=$!
+    sleep 2
+    curl -fsS http://127.0.0.1:25000/config_dump | grep -o '"lb":' | wc -l
+    kill "${pf}" 2>/dev/null || true
+    wait "${pf}" 2>/dev/null || true
+}
+
+control_proxies() {
+    kubectl -n plexus-system port-forward deploy/plexus-control 25015:15015 >/dev/null 2>&1 &
+    pf=$!
+    sleep 2
+    curl -fsS http://127.0.0.1:25015/debug/proxies || true
+    kill "${pf}" 2>/dev/null || true
+    wait "${pf}" 2>/dev/null || true
+}
+
+# Runs last: it scopes the client to the echo service.
+scoping() {
+    before=$(client_clusters)
+    kubectl apply -f - <<EOF >/dev/null || return 1
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: ProxyScope
+metadata: { name: client, namespace: demo }
+spec:
+  selector: { matchLabels: { app: client } }
+  hosts: ["./echo"]
+EOF
+    i=0
+    while :; do
+        after=$(client_clusters)
+        [ "${after}" -ge "${before}" ] || break
+        i=$((i + 1)); [ "${i}" -lt 30 ] || return 1
+        sleep 2
+    done
+    scopes=$(control_proxies | grep -o '"scope":"demo/client"' | wc -l)
+    # STRICT mode and the echo-callers policy admit only the client's mTLS identity.
+    out=$(tally demo client http://echo.demo:8080/public/a --count 20)
+    ok=$(echo "${out}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
+    echo "  client clusters before the scope: ${before}, after: ${after}"
+    echo "  proxies with scope demo/client on /debug/proxies: ${scopes}"
+    echo "${out}" | sed 's/^/  /'
+    [ "${after}" -lt "${before}" ] && [ "${after}" -gt 0 ] && [ "${scopes}" -ge 1 ] && [ "${ok}" -eq 20 ]
+}
+
 check 'Pod in an enabled namespace is injected' injected
 check 'Pod that opts out is not injected' opted_out
 check 'Kubelet probes work in STRICT mode' probes_work
@@ -614,6 +661,7 @@ check 'Egress gateway carries external traffic in kind' egress_gateway
 check 'Registry-only mesh refuses unregistered destinations in kind' registry_only
 check 'Request conditions and JWT work in kind' request_policy
 check 'Endpoint changes in kind are sent as deltas' deltas
+check 'Proxy scoping in kind' scoping
 
 echo "passed=${passed} failed=${failed}"
 if [ "${failed}" -ne 0 ]; then
