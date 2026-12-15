@@ -138,6 +138,73 @@ async fn a_route_to_a_service_outside_the_scope_keeps_working() {
     assert_eq!(to_echo.as_deref(), Some("v1"));
 }
 
+/// Scenario: A route target outside the scope keeps mTLS to its pods
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_target_outside_the_scope_keeps_mtls_to_its_pods() {
+    let echo = plexus_echo::start("v1", Behaviour::default())
+        .await
+        .unwrap();
+    let backup = plexus_echo::start("backup", Behaviour::default())
+        .await
+        .unwrap();
+    let (listen, to_pod, pod) = (free_port(), free_port(), free_port());
+    // backup's pod is meshed behind the `api` proxy; the client captures a
+    // connection to the pod's address.
+    let yaml = format!(
+        "settings: {{ mtlsMode: PERMISSIVE }}
+services:
+{}  - name: backup
+    namespace: demo
+    vip: 10.96.0.11
+    ports: [{{ name: http, port: 8080, protocol: http }}]
+    endpoints: [{{ address: 127.0.0.1, port: {pod}, serviceAccount: api, mesh: true }}]
+proxies:
+{}    captures: [{{ name: to-pod, port: {to_pod}, originalDestination: \"127.0.0.1:{pod}\" }}]
+  - id: api
+    namespace: demo
+    inbound: [{{ name: inbound, port: {pod}, targetPort: {backup} }}]
+{SCOPE}routes:
+  - name: echo
+    namespace: demo
+    spec: {{ hosts: [echo], http: [{{ matches: [{{ path: {{ prefix: /backup }} }}], route: [{{ host: backup }}] }}] }}
+",
+        service("echo", "10.96.0.10", &[echo.addr.port()]),
+        client_proxy(listen),
+        backup = backup.addr.port(),
+    );
+    let mesh = Mesh::start(&yaml).await;
+    let api = mesh.proxy("api", "api-token").await;
+    let client = mesh.proxy("client", "client-token").await;
+    let dump: serde_json::Value =
+        serde_json::from_str(&client.admin("/config_dump").await.body).unwrap();
+    let identities = dump["config"]["mesh_endpoints"][format!("127.0.0.1:{pod}")].clone();
+    let r = plexus_echo::get(local(to_pod), "backup.demo:8080", "/", &[])
+        .await
+        .unwrap();
+    let m = api.metrics().await;
+    let mtls = metric(
+        &m,
+        &[
+            "plexus_tcp_connections_total",
+            "mtls=\"true\"",
+            "peer_identity=\"spiffe://cluster.local/ns/demo/sa/client\"",
+        ],
+    );
+    let plaintext = metric(&m, &["plexus_tcp_connections_total", "mtls=\"false\""]);
+    println!(
+        "mesh endpoint 127.0.0.1:{pod} in the client's config: {identities}; captured GET: {} {}; server connections: mTLS from sa/client {mtls:?}, plaintext {plaintext:?}",
+        r.status,
+        r.body.trim()
+    );
+    assert_eq!(
+        identities,
+        serde_json::json!(["spiffe://cluster.local/ns/demo/sa/api"])
+    );
+    assert_eq!((r.status, r.body.as_str()), (200, "backup"));
+    assert_eq!(mtls, Some(1.0));
+    assert_eq!(plaintext, None);
+}
+
 /// Scenario: A registry-only proxy refuses services outside its scope
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_registry_only_proxy_refuses_services_outside_its_scope() {

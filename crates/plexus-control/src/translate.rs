@@ -839,16 +839,22 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
     let namespace = node.namespace.as_str();
     let labels = workload_labels(mesh, node);
     let mut clusters = BTreeMap::new();
+    // The cluster names of each service, in the order of `mesh.services`.
+    let mut service_clusters: Vec<Vec<String>> = Vec::with_capacity(mesh.services.len());
     for svc in &mesh.services {
         let policy = mesh.policy_for(svc);
+        let mut own = Vec::new();
         for sp in &svc.ports {
             let c = build_cluster(mesh, svc, sp, policy, None);
+            own.push(c.name.clone());
             clusters.insert(c.name.clone(), c);
             for subset in policy.iter().flat_map(|p| p.spec.subsets.iter()) {
                 let c = build_cluster(mesh, svc, sp, policy, Some(subset));
+                own.push(c.name.clone());
                 clusters.insert(c.name.clone(), c);
             }
         }
+        service_clusters.push(own);
     }
     let names: BTreeSet<String> = clusters.keys().cloned().collect();
 
@@ -903,26 +909,6 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
         }
     }
     outbound.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
-
-    let mut mesh_endpoints: BTreeMap<(String, u32), BTreeSet<String>> = BTreeMap::new();
-    for svc in mesh
-        .services
-        .iter()
-        .filter(|s| wanted(&s.namespace, &s.name))
-    {
-        for e in &svc.endpoints {
-            let (Some(sa), true) = (&e.service_account, e.mesh) else {
-                continue;
-            };
-            let id = SpiffeId::new(&mesh.settings.trust_domain, &svc.namespace, sa).to_string();
-            for sp in &svc.ports {
-                mesh_endpoints
-                    .entry((e.address.to_string(), u32::from(e.target_port(sp))))
-                    .or_default()
-                    .insert(id.clone());
-            }
-        }
-    }
 
     let gateway = is_gateway(mesh, node);
     let mut listeners = Vec::new();
@@ -1013,6 +999,28 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
         let used =
             referenced_clusters(&listeners, &route_tables, &outbound, &external_destinations);
         clusters.retain(|name, _| used.contains(name));
+    }
+
+    // Mesh endpoints of the services in scope and of those whose clusters the
+    // proxy keeps, such as route targets outside the scope: their pod
+    // addresses are known endpoints, so captured connections to them need mTLS.
+    let mut mesh_endpoints: BTreeMap<(String, u32), BTreeSet<String>> = BTreeMap::new();
+    for (svc, own) in mesh.services.iter().zip(&service_clusters) {
+        if !wanted(&svc.namespace, &svc.name) && !own.iter().any(|c| clusters.contains_key(c)) {
+            continue;
+        }
+        for e in &svc.endpoints {
+            let (Some(sa), true) = (&e.service_account, e.mesh) else {
+                continue;
+            };
+            let id = SpiffeId::new(&mesh.settings.trust_domain, &svc.namespace, sa).to_string();
+            for sp in &svc.ports {
+                mesh_endpoints
+                    .entry((e.address.to_string(), u32::from(e.target_port(sp))))
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
     }
 
     pb::ProxyConfig {
@@ -1897,7 +1905,12 @@ proxies:
                 ],
                 vec!["outbound|8080 echo.demo.svc.cluster.local:8080".into()],
                 vec!["10.96.0.10:8080".into(), "10.96.0.12:5432".into()],
-                vec!["10.0.0.1:9080".into(), "10.0.0.3:5432".into()],
+                // backup's pod comes with backup's cluster.
+                vec![
+                    "10.0.0.1:9080".into(),
+                    "10.0.0.2:9080".into(),
+                    "10.0.0.3:5432".into(),
+                ],
                 vec![],
             ]
         );
@@ -1956,6 +1969,40 @@ proxies:
                 .iter()
                 .any(|c| c.name == "outbound|8080|v1|echo.demo.svc.cluster.local"),
             "subset clusters that no route uses are not sent"
+        );
+    }
+
+    /// Scenario: A route target outside the scope keeps mTLS to its pods
+    #[test]
+    fn a_route_target_outside_the_scope_keeps_its_mesh_endpoints() {
+        let m = scoped_mesh();
+        let client = proxy_config(&m, &node("client-1.demo", "demo"));
+        let backup: Vec<_> = client
+            .mesh_endpoints
+            .iter()
+            .filter(|e| e.address == "10.0.0.2")
+            .map(|e| (e.port, e.identities.clone()))
+            .collect();
+        assert_eq!(
+            backup,
+            [(
+                9080,
+                vec!["spiffe://cluster.local/ns/demo/sa/backup".to_owned()]
+            )]
+        );
+        // web, outside the scope and no route's target, stays unknown.
+        assert!(
+            !client
+                .mesh_endpoints
+                .iter()
+                .any(|e| e.address == "10.0.0.4")
+        );
+        let cfg = plexus_proxy::config::Config::try_from(client).unwrap();
+        let pod = "10.0.0.2:9080".parse().unwrap();
+        assert!(cfg.service_endpoints.contains(&pod));
+        assert_eq!(
+            cfg.mesh_endpoints.get(&pod).map(Vec::as_slice),
+            Some(&["spiffe://cluster.local/ns/demo/sa/backup".to_owned()][..])
         );
     }
 

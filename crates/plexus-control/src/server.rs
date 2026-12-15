@@ -355,7 +355,15 @@ async fn serve_stream(
                     continue;
                 }
                 state.metrics.nacks.inc();
-                let (version, delta_base) = sent.map_or((String::new(), None), |s| (s.version, s.base));
+                let Some(Sent { version, base: delta_base }) = sent else {
+                    // A response no longer tracked is older than every tracked
+                    // one, and the proxy still answers those: record it only.
+                    tracing::warn!(proxy = %node.id, nonce = %req.response_nonce, error = %req.error_detail, "untracked config response rejected by proxy");
+                    state.update(stream_id, |p| {
+                        p.last_nack = Some(Nack { version: String::new(), error: req.error_detail.clone() });
+                    });
+                    continue;
+                };
                 tracing::warn!(proxy = %node.id, %version, error = %req.error_detail, "config rejected by proxy");
                 state.update(stream_id, |p| {
                     p.acked_version = req.version_info.clone();

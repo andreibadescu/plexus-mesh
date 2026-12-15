@@ -2,9 +2,9 @@
 
 ## 1. Control plane fixes
 
-- [ ] 1.1 Mesh endpoints of services whose clusters a scoped proxy keeps;
-  unit test
-- [ ] 1.2 A NACK for an untracked nonce only counts and records; e2e test
+- [x] 1.1 Mesh endpoints of services whose clusters a scoped proxy keeps;
+  unit and e2e tests
+- [x] 1.2 A NACK for an untracked nonce only counts and records; e2e test
 
 ## 2. HTTP/2 between proxies
 

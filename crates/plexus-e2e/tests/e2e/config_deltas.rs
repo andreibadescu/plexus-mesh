@@ -346,3 +346,61 @@ async fn a_proxy_on_an_old_style_version_gets_a_complete_config() {
     assert_eq!(first.version_info.len(), 32);
     assert!(first.version_info.bytes().all(|b| b.is_ascii_hexdigit()));
 }
+
+/// Scenario: A rejection of an evicted response changes nothing else
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejection_of_an_evicted_response_changes_nothing_else() {
+    let listen = free_port();
+    let mesh = Mesh::start(&mesh_yaml(&[9001], false, listen)).await;
+    let mut raw = Pxds::connect(&mesh, "", true).await;
+    let first = raw.next(Duration::from_secs(5)).await.unwrap();
+    // 17 more responses, none answered: the control plane tracks the last 16.
+    let mut ports = vec![9001];
+    let mut newest = first.clone();
+    for i in 1..=17u16 {
+        ports.push(9001 + i);
+        mesh.write_mesh(&mesh_yaml(&ports, false, listen));
+        newest = raw.next(Duration::from_secs(5)).await.unwrap();
+        assert!(!delta_of(&newest).base_version.is_empty());
+    }
+    assert_eq!(newest.nonce, "18");
+    let nacks_before = control_metrics(&mesh).await;
+
+    raw.nack(&first, "").await;
+    // Longer than the retry delay of a tracked rejection.
+    let after_nack = raw.next(Duration::from_secs(7)).await;
+    let nacks = metric(
+        &control_metrics(&mesh).await,
+        &["plexus_control_nacks_total"],
+    );
+    let proxies = mesh.proxies().await;
+    let last_nack = proxies
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["last_nack"].clone())
+        .find(|n| !n.is_null());
+    println!(
+        "nonce 1 rejected after nonce 18: response within 7 s {:?}, nacks {:?} (before {:?}), last_nack {last_nack:?}",
+        after_nack.as_ref().map(|r| (&r.nonce, complete(r))),
+        nacks,
+        metric(&nacks_before, &["plexus_control_nacks_total"]),
+    );
+    assert!(after_nack.is_none(), "nothing is resent");
+    assert_eq!(nacks, Some(1.0));
+    let last_nack = last_nack.expect("last_nack");
+    assert_eq!(last_nack["version"], "");
+    assert_eq!(last_nack["error"], "rejected by the test");
+
+    raw.ack(&newest).await;
+    ports.push(9100);
+    mesh.write_mesh(&mesh_yaml(&ports, false, listen));
+    let next = raw.next(Duration::from_secs(5)).await.unwrap();
+    let d = delta_of(&next);
+    println!(
+        "next change: delta on {} (newest {})",
+        d.base_version, newest.version_info
+    );
+    assert_eq!(d.base_version, newest.version_info);
+    assert_eq!(names(&d.clusters, delta::cluster_key), vec![ECHO_CLUSTER]);
+}
