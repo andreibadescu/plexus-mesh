@@ -2,8 +2,8 @@
 
 ## 1. Versions and deltas
 
-- [ ] 1.1 Config versions from truncated SHA-256 with aws-lc-rs; unit test
-- [ ] 1.2 `canonical` replaces a missing inbound policy with the default;
+- [x] 1.1 Config versions from truncated SHA-256 with aws-lc-rs; unit test
+- [x] 1.2 `canonical` replaces a missing inbound policy with the default;
   `proptest` round trip and unknown-removal properties in `plexus-api`
 
 ## 2. Scopes

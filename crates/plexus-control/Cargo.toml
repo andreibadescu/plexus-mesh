@@ -14,6 +14,7 @@ workspace = true
 plexus-api.workspace = true
 plexus-identity.workspace = true
 anyhow.workspace = true
+aws-lc-rs.workspace = true
 arc-swap.workspace = true
 bytes.workspace = true
 clap.workspace = true

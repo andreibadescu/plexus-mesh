@@ -1,7 +1,6 @@
 //! Mesh model -> per-proxy `ProxyConfig`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use plexus_api::v1 as pb;
 use plexus_identity::SpiffeId;
@@ -34,11 +33,14 @@ pub fn egress_cluster_name(namespace: &str, name: &str) -> String {
     format!("egress|{namespace}/{name}")
 }
 
-/// Stable version string for a config: a hash of its encoding.
+/// Stable version string for a config: the first 128 bits of the SHA-256
+/// digest of its encoding, in hex.
 pub fn version(cfg: &pb::ProxyConfig) -> String {
-    let mut h = DefaultHasher::new();
-    cfg.encode_to_vec().hash(&mut h);
-    format!("{:016x}", h.finish())
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cfg.encode_to_vec());
+    digest.as_ref()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn proto(p: AppProtocol) -> pb::Protocol {
@@ -1655,5 +1657,29 @@ proxies:
         m.settings.capture = true;
         plexus_proxy::config::Config::try_from(proxy_config(&m, &node("web-1.demo", "demo")))
             .unwrap();
+    }
+
+    /// Scenario: Config versions are SHA-256 digests
+    #[test]
+    fn config_versions_are_sha256_digests() {
+        let empty = pb::ProxyConfig::default();
+        // SHA-256 of the empty string.
+        assert_eq!(version(&empty), "e3b0c44298fc1c149afbf4c8996fb924");
+        let cfg = proxy_config(&mesh(), &node("client", "demo"));
+        let bytes = cfg.encode_to_vec();
+        let want = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+        let v = version(&cfg);
+        assert_eq!(v.len(), 32);
+        assert!(v.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(
+            want.as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .starts_with(&v)
+        );
+        let mut other = cfg.clone();
+        other.clusters.pop();
+        assert_ne!(version(&other), v);
     }
 }

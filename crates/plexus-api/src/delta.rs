@@ -91,7 +91,9 @@ fn sorted<T>(mut items: Vec<T>, key: fn(&T) -> String) -> Vec<T> {
     items
 }
 
-/// `cfg` with every resource list sorted by key, as [`apply`] returns it.
+/// `cfg` with every resource list sorted by key and a missing inbound policy
+/// replaced by the default one, as [`apply`] returns it. A config without an
+/// inbound policy means the default one.
 pub fn canonical(cfg: ProxyConfig) -> ProxyConfig {
     ProxyConfig {
         listeners: sorted(cfg.listeners, listener_key),
@@ -100,7 +102,8 @@ pub fn canonical(cfg: ProxyConfig) -> ProxyConfig {
         outbound_services: sorted(cfg.outbound_services, outbound_service_key),
         mesh_endpoints: sorted(cfg.mesh_endpoints, mesh_endpoint_key),
         external_destinations: sorted(cfg.external_destinations, external_destination_key),
-        ..cfg
+        inbound: Some(cfg.inbound.unwrap_or_default()),
+        outbound_policy: cfg.outbound_policy,
     }
 }
 
@@ -326,9 +329,7 @@ mod tests {
         b.inbound = None;
         for (from, to) in [(&a, &b), (&b, &a)] {
             let d = diff(from, to, "v");
-            let mut want = canonical(to.clone());
-            want.inbound.get_or_insert_with(Default::default);
-            assert_eq!(apply(from, &d).unwrap(), want);
+            assert_eq!(apply(from, &d).unwrap(), canonical(to.clone()));
         }
     }
 
@@ -351,5 +352,216 @@ mod tests {
             apply(&base, &twice).unwrap_err(),
             r#"delta changes cluster "a" twice"#
         );
+    }
+
+    /// Generated configs: small key spaces so that two configs share some
+    /// keys, every list in random order and keys unique within a list.
+    mod generated {
+        use super::*;
+        use crate::v1::{HttpListener, Label, Route, RouteAction, WeightedCluster};
+        use proptest::collection::{btree_map, vec};
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+        const ADDRESSES: [&str; 3] = ["10.0.0.1", "10.0.0.2", "fd00::1"];
+
+        fn name() -> impl Strategy<Value = String> {
+            proptest::sample::select(&NAMES[..]).prop_map(str::to_owned)
+        }
+
+        fn address_port() -> impl Strategy<Value = (String, u32)> {
+            (proptest::sample::select(&ADDRESSES[..]), 1u32..4).prop_map(|(a, p)| (a.to_owned(), p))
+        }
+
+        fn listeners() -> impl Strategy<Value = Vec<Listener>> {
+            btree_map(name(), (1u32..4, proptest::option::of(name())), 0..4).prop_map(|m| {
+                m.into_iter()
+                    .map(|(name, (port, table))| Listener {
+                        address: "127.0.0.1".into(),
+                        port: 15000 + port,
+                        kind: Some(match table {
+                            Some(route_table) => listener::Kind::Http(HttpListener { route_table }),
+                            None => listener::Kind::OutboundCapture(Default::default()),
+                        }),
+                        name,
+                    })
+                    .collect()
+            })
+        }
+
+        fn route_tables() -> impl Strategy<Value = Vec<RouteTable>> {
+            btree_map(name(), vec((name(), name(), 0u32..3), 0..3), 0..4).prop_map(|m| {
+                m.into_iter()
+                    .map(|(name, hosts)| RouteTable {
+                        name,
+                        virtual_hosts: hosts
+                            .into_iter()
+                            .map(|(host, cluster, weight)| VirtualHost {
+                                domains: vec![host.clone()],
+                                name: host,
+                                routes: vec![Route {
+                                    r#match: None,
+                                    action: Some(RouteAction {
+                                        clusters: vec![WeightedCluster { cluster, weight }],
+                                        ..Default::default()
+                                    }),
+                                }],
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            })
+        }
+
+        fn clusters() -> impl Strategy<Value = Vec<Cluster>> {
+            btree_map(name(), (vec(address_port(), 0..3), 0i32..3), 0..4).prop_map(|m| {
+                m.into_iter()
+                    .map(|(name, (endpoints, lb))| Cluster {
+                        name,
+                        lb_policy: lb,
+                        endpoints: endpoints
+                            .into_iter()
+                            .map(|(address, port)| Endpoint {
+                                address,
+                                port,
+                                labels: vec![Label {
+                                    key: "version".into(),
+                                    value: format!("v{port}"),
+                                }],
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+        }
+
+        fn outbound_services() -> impl Strategy<Value = Vec<OutboundService>> {
+            btree_map(address_port(), (any::<bool>(), name()), 0..4).prop_map(|m| {
+                m.into_iter()
+                    .map(|((address, port), (tcp, target))| OutboundService {
+                        address,
+                        port,
+                        protocol: if tcp { Protocol::Tcp } else { Protocol::Http1 }.into(),
+                        route_table: if tcp { String::new() } else { target.clone() },
+                        cluster: if tcp { target } else { String::new() },
+                    })
+                    .collect()
+            })
+        }
+
+        fn mesh_endpoints() -> impl Strategy<Value = Vec<MeshEndpoint>> {
+            btree_map(address_port(), vec(name(), 1..3), 0..4).prop_map(|m| {
+                m.into_iter()
+                    .map(|((address, port), ids)| MeshEndpoint {
+                        address,
+                        port,
+                        identities: ids
+                            .into_iter()
+                            .map(|sa| format!("spiffe://cluster.local/ns/demo/sa/{sa}"))
+                            .collect(),
+                    })
+                    .collect()
+            })
+        }
+
+        fn external_destinations() -> impl Strategy<Value = Vec<ExternalDestination>> {
+            btree_map((name(), 1u32..4), proptest::option::of(name()), 0..4).prop_map(|m| {
+                m.into_iter()
+                    .map(|((host, port), gateway)| ExternalDestination {
+                        host: format!("{host}.example.com"),
+                        port: 440 + port,
+                        gateway_cluster: gateway.unwrap_or_default(),
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+        }
+
+        /// No inbound policy, the default one, or a STRICT one with HTTP ports.
+        fn inbound() -> impl Strategy<Value = Option<InboundPolicy>> {
+            prop_oneof![
+                Just(None),
+                Just(Some(InboundPolicy::default())),
+                vec(1u32..4, 0..3).prop_map(|http_ports| Some(InboundPolicy {
+                    mtls_mode: MtlsMode::Strict.into(),
+                    trust_domain: "cluster.local".into(),
+                    http_ports,
+                    ..Default::default()
+                })),
+            ]
+        }
+
+        fn config() -> impl Strategy<Value = ProxyConfig> {
+            (
+                listeners().prop_shuffle(),
+                route_tables().prop_shuffle(),
+                clusters().prop_shuffle(),
+                outbound_services().prop_shuffle(),
+                mesh_endpoints().prop_shuffle(),
+                external_destinations().prop_shuffle(),
+                inbound(),
+                0i32..2,
+            )
+                .prop_map(
+                    |(
+                        listeners,
+                        route_tables,
+                        clusters,
+                        outbound_services,
+                        mesh_endpoints,
+                        external_destinations,
+                        inbound,
+                        outbound_policy,
+                    )| ProxyConfig {
+                        listeners,
+                        route_tables,
+                        clusters,
+                        outbound_services,
+                        mesh_endpoints,
+                        external_destinations,
+                        inbound,
+                        outbound_policy,
+                    },
+                )
+        }
+
+        fn runner() -> Config {
+            Config {
+                cases: 512,
+                failure_persistence: None,
+                ..Config::default()
+            }
+        }
+
+        proptest! {
+            #![proptest_config(runner())]
+
+            /// Scenario: Generated config pairs round trip
+            #[test]
+            fn generated_config_pairs_round_trip(base in config(), next in config()) {
+                let d = diff(&base, &next, "v");
+                prop_assert_eq!(apply(&base, &d).unwrap(), canonical(next.clone()));
+                // A delta to the same config changes nothing.
+                let same = diff(&next, &next, "v");
+                prop_assert!(same.clusters.is_empty() && same.removed_clusters.is_empty());
+                prop_assert_eq!(apply(&next, &same).unwrap(), canonical(next));
+            }
+
+            /// Scenario: Generated deltas with unknown removals are refused
+            #[test]
+            fn generated_deltas_with_unknown_removals_are_refused(
+                base in config(),
+                next in config(),
+                missing in "[e-z]{1,3}",
+            ) {
+                let mut d = diff(&base, &next, "v");
+                d.removed_clusters.push(missing.clone());
+                let e = apply(&base, &d).unwrap_err();
+                prop_assert_eq!(e, format!("delta removes unknown cluster {missing:?}"));
+            }
+        }
     }
 }
