@@ -213,6 +213,32 @@ client_peer_count() {
         grep 'peer_identity="spiffe://cluster.local/ns/demo/sa/client"' | awk '{ n += $2 } END { print n + 0 }'
 }
 
+# Runs before pod_ip_mtls, whose connections to pod addresses are L4.
+http2_between_proxies() {
+    pods=$(kubectl -n demo get pod -l app=echo -o jsonpath='{.items[*].metadata.name}')
+    client=$(kubectl -n demo get pod -l app=client -o jsonpath='{.items[0].metadata.name}')
+    [ -n "${pods}" ] && [ -n "${client}" ] || return 1
+    before=$(for pod in ${pods}; do client_peer_count "${pod}"; done)
+    out=$(tally demo client http://echo.demo:8080/ --count 40 --concurrency 20 --header x-echo-delay-ms=200)
+    echo "${out}" | sed 's/^/  /'
+    ok=$(echo "${out}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
+    bad=0
+    i=0
+    for pod in ${pods}; do
+        i=$((i + 1))
+        was=$(echo "${before}" | sed -n "${i}p")
+        after=$(client_peer_count "${pod}")
+        echo "  mTLS connections from sa/client on ${pod}: ${was} -> ${after}"
+        [ "${after}" -le "$((was + 1))" ] || bad=1
+    done
+    metrics=$(stats "${client}")
+    lines=$(echo "${metrics}" | grep '^plexus_upstream_connections_total' | grep 'echo.demo' || true)
+    echo "${lines}" | sed 's/^/  client: /'
+    h2=$(echo "${lines}" | awk '/protocol="http2"/ { n += $2 } END { print n + 0 }')
+    h1=$(echo "${lines}" | awk '/protocol="http1"/ { n += $2 } END { print n + 0 }')
+    [ "${ok}" -eq 40 ] && [ "${bad}" -eq 0 ] && [ "${h2}" -gt 0 ] && [ "${h1}" -eq 0 ]
+}
+
 pod_ip_mtls() {
     pod=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].metadata.name}')
     before=$(client_peer_count "${pod}")
@@ -649,6 +675,7 @@ check 'Kubelet probes work in STRICT mode' probes_work
 check 'TrafficRoute splits traffic in kind' split
 check 'Mesh pod reaches mesh service over mTLS in kind' mesh_mtls
 check 'Mesh traffic in kind negotiates hybrid post-quantum key exchange' post_quantum
+check 'HTTP/2 between proxies in kind' http2_between_proxies
 check 'Non-mesh pod is rejected in STRICT mode' outsider_rejected
 check 'Unknown captured destination passes through' passthrough
 check 'Meshed client reaches a meshed pod by IP over mTLS' pod_ip_mtls
