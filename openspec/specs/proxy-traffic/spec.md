@@ -187,3 +187,16 @@ default, such connections pass through.
 - **THEN** the client's request with an unregistered host to the external
   server, which passed through before, fails, while requests through the egress
   gateway and to mesh services still get 200
+
+### Requirement: Host values with an empty port
+
+Proxies SHALL read no host from a Host value or URI authority whose port is
+empty or not numeric.
+
+#### Scenario: A Host with an empty port names no host
+
+- **WHEN** a captured connection starts with a request with `Host:
+  api.example.com:`, and the values `api.example.com:` and
+  `api.example.com:8080` are read as hosts
+- **THEN** the connection and the first value name no host, and the second gives
+  `api.example.com`
