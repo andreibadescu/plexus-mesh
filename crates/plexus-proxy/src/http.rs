@@ -445,7 +445,11 @@ async fn route_and_forward(
     };
 
     let forward = attempt_loop(state, &cluster, &out, &mut body, &retry, attempts, guard);
-    let resp = match action.timeout {
+    // At gateways, a route without a timeout gets the gateway request timeout.
+    let timeout = action
+        .timeout
+        .or_else(|| ctx.edge.and(state.gateway_limits.request_timeout));
+    let resp = match timeout {
         Some(t) => match tokio::time::timeout(t, forward).await {
             Ok(r) => r,
             Err(_) => local_reply(StatusCode::GATEWAY_TIMEOUT, "upstream request timeout"),

@@ -22,7 +22,7 @@
 - [ ] 3.3 Capture of external destinations through a gateway or directly, and
   the registry-only policy
 - [ ] 3.4 Egress listeners: mTLS, CONNECT tunnels and policy checks
-- [ ] 3.5 Gateway request timeout and its setting
+- [x] 3.5 Gateway request timeout and its setting
 
 ## 4. Verification and delivery
 

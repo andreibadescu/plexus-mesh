@@ -494,6 +494,49 @@ async fn gateway_refuses_requests_that_are_not_for_a_path() {
     );
 }
 
+/// Scenario: Gateway requests without a route timeout are bounded
+#[tokio::test]
+async fn gateway_requests_without_a_route_timeout_are_bounded() {
+    let s = Setup::new().await;
+    let yaml = s.yaml("", "").replace(
+        "      http: [{ route: [{ host: api }] }]",
+        "      http:
+        - { matches: [{ path: { prefix: /patient } }], route: [{ host: api }], timeout: 3s }
+        - route: [{ host: api }]",
+    );
+    assert!(yaml.contains("/patient"), "route rules replaced");
+    let limits = GatewayLimits {
+        request_timeout: Some(Duration::from_secs(1)),
+        ..GatewayLimits::default()
+    };
+    let (_mesh, _api, _gateway) = start_with(&yaml, limits).await;
+    let slow = [("x-echo-delay-ms", "2000")];
+
+    let started = tokio::time::Instant::now();
+    let r = plexus_echo::get(local(s.http), HOST, "/slow", &slow)
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    println!("route without timeout: {} after {took:?}", r.status);
+    assert_eq!(r.status, 504);
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(1900),
+        "{took:?}"
+    );
+
+    let started = tokio::time::Instant::now();
+    let r = plexus_echo::get(local(s.http), HOST, "/patient", &slow)
+        .await
+        .unwrap();
+    println!(
+        "route with a 3 s timeout: {} {} after {:?}",
+        r.status,
+        r.body,
+        started.elapsed()
+    );
+    assert_eq!((r.status, r.body.as_str()), (200, "api"));
+}
+
 /// Scenario: Idle gateway connections are closed
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_gateway_connections_are_closed() {

@@ -29,6 +29,9 @@ pub struct GatewayLimits {
     /// Connections each gateway listener holds at once; further ones are
     /// closed as soon as they are accepted.
     pub max_connections: usize,
+    /// Timeout for requests on HTTP and HTTPS gateway listeners whose route
+    /// sets none, until the response starts; `None` turns it off.
+    pub request_timeout: Option<Duration>,
 }
 
 impl Default for GatewayLimits {
@@ -36,6 +39,7 @@ impl Default for GatewayLimits {
         Self {
             idle_timeout: Duration::from_secs(30),
             max_connections: 10_000,
+            request_timeout: Some(Duration::from_secs(60)),
         }
     }
 }

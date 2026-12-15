@@ -77,6 +77,14 @@ struct RunArgs {
     #[arg(long, env = "PLEXUS_GATEWAY_MAX_CONNECTIONS", default_value_t = 10_000,
         value_parser = clap::value_parser!(u32).range(1..))]
     gateway_max_connections: u32,
+    /// Seconds a gateway request whose route sets no timeout may wait for its
+    /// response to start; 0 turns the limit off.
+    #[arg(
+        long,
+        env = "PLEXUS_GATEWAY_REQUEST_TIMEOUT_SECONDS",
+        default_value_t = 60
+    )]
+    gateway_request_timeout_seconds: u64,
 }
 
 #[derive(Parser)]
@@ -150,6 +158,8 @@ async fn run(a: RunArgs) -> Result<()> {
             gateway_limits: GatewayLimits {
                 idle_timeout: Duration::from_secs(a.gateway_idle_seconds),
                 max_connections: usize::try_from(a.gateway_max_connections)?,
+                request_timeout: Some(Duration::from_secs(a.gateway_request_timeout_seconds))
+                    .filter(|t| !t.is_zero()),
             },
         },
         shutdown_signal(),
