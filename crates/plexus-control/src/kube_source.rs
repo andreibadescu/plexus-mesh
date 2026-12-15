@@ -14,7 +14,7 @@ use kube::{Api, Client, Resource, ResourceExt};
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, watch};
 
-use crate::crd::{AccessPolicy, DestinationPolicy, MtlsPolicy, TrafficRoute};
+use crate::crd::{AccessPolicy, DestinationPolicy, JwtPolicy, MtlsPolicy, TrafficRoute};
 use crate::model::{
     AppProtocol, Endpoint, Mesh, MeshSettings, Named, Service, ServicePort, Workload,
 };
@@ -64,6 +64,7 @@ pub struct Objects {
     pub policies: Vec<Arc<DestinationPolicy>>,
     pub access_policies: Vec<Arc<AccessPolicy>>,
     pub mtls_policies: Vec<Arc<MtlsPolicy>>,
+    pub jwt_policies: Vec<Arc<JwtPolicy>>,
 }
 
 fn named<K: Resource, S>(objects: &[Arc<K>], spec: impl Fn(&K) -> S) -> Vec<Named<S>> {
@@ -179,6 +180,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
         proxies: Vec::new(),
         access_policies: named(&o.access_policies, |p| p.spec.clone()),
         mtls_policies: named(&o.mtls_policies, |p| p.spec.clone()),
+        jwt_policies: named(&o.jwt_policies, |p| p.spec.clone()),
         workloads: pods
             .iter()
             .filter(|p| has_sidecar(p))
@@ -191,6 +193,11 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                         .unwrap_or_else(|| "default".into())
                 }),
                 labels: p.labels().clone(),
+                address: p
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.pod_ip.as_deref())
+                    .and_then(|ip| ip.parse().ok()),
             })
             .collect(),
     };
@@ -206,6 +213,7 @@ struct Stores {
     policies: Store<DestinationPolicy>,
     access_policies: Store<AccessPolicy>,
     mtls_policies: Store<MtlsPolicy>,
+    jwt_policies: Store<JwtPolicy>,
 }
 
 impl Stores {
@@ -218,6 +226,7 @@ impl Stores {
             policies: self.policies.state(),
             access_policies: self.access_policies.state(),
             mtls_policies: self.mtls_policies.state(),
+            jwt_policies: self.jwt_policies.state(),
         }
     }
 }
@@ -246,7 +255,9 @@ pub async fn run(
     let (access_policies, w) = reflector::store();
     watch_into(Api::<AccessPolicy>::all(client.clone()), w, notify.clone());
     let (mtls_policies, w) = reflector::store();
-    watch_into(Api::<MtlsPolicy>::all(client), w, notify.clone());
+    watch_into(Api::<MtlsPolicy>::all(client.clone()), w, notify.clone());
+    let (jwt_policies, w) = reflector::store();
+    watch_into(Api::<JwtPolicy>::all(client), w, notify.clone());
     let stores = Stores {
         services,
         slices,
@@ -255,6 +266,7 @@ pub async fn run(
         policies,
         access_policies,
         mtls_policies,
+        jwt_policies,
     };
     stores.services.wait_until_ready().await?;
     stores.slices.wait_until_ready().await?;
@@ -263,6 +275,7 @@ pub async fn run(
     stores.policies.wait_until_ready().await?;
     stores.access_policies.wait_until_ready().await?;
     stores.mtls_policies.wait_until_ready().await?;
+    stores.jwt_policies.wait_until_ready().await?;
     tracing::info!("kubernetes caches synced");
     loop {
         let mesh = build_mesh(&settings, &stores.snapshot());
@@ -353,5 +366,38 @@ mod tests {
             mesh.mtls_policies[0].spec.mode,
             crate::model::MtlsMode::Strict
         );
+    }
+
+    /// Scenario: JwtPolicy objects and pod addresses build the model
+    #[test]
+    fn jwt_policies_and_pod_addresses_build_the_model() {
+        let objects = Objects {
+            pods: vec![obj(serde_json::json!({
+                "metadata": { "name": "echo-1", "namespace": "demo", "labels": { "app": "echo" } },
+                "spec": { "serviceAccountName": "echo", "initContainers": [{ "name": PROXY_CONTAINER }], "containers": [{ "name": "app" }] },
+                "status": { "podIP": "10.244.0.8" }
+            }))],
+            jwt_policies: vec![obj(serde_json::json!({
+                "apiVersion": "mesh.plexus.dev/v1alpha1", "kind": "JwtPolicy",
+                "metadata": { "name": "users", "namespace": "demo" },
+                "spec": { "selector": { "matchLabels": { "app": "echo" } },
+                          "issuers": [{ "issuer": "https://issuer.example.com", "audiences": ["echo"], "jwks": "{\"keys\":[]}" }] }
+            }))],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        assert_eq!(
+            mesh.workloads[0].address,
+            Some("10.244.0.8".parse().unwrap())
+        );
+        let jwt = &mesh.jwt_policies[0];
+        assert_eq!(
+            (jwt.namespace.as_str(), jwt.name.as_str()),
+            ("demo", "users")
+        );
+        assert_eq!(jwt.spec.selector.match_labels["app"], "echo");
+        assert_eq!(jwt.spec.issuers[0].issuer, "https://issuer.example.com");
+        assert_eq!(jwt.spec.issuers[0].audiences, ["echo"]);
+        assert_eq!(jwt.spec.issuers[0].jwks, r#"{"keys":[]}"#);
     }
 }

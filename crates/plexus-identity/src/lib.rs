@@ -2,6 +2,7 @@
 //! the rustls pieces that make proxies verify each other by SPIFFE ID.
 
 mod ca;
+pub mod jwt;
 mod spiffe;
 mod tls;
 

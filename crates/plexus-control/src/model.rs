@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crd::{AccessPolicySpec, DestinationPolicySpec, MtlsPolicySpec, TrafficRouteSpec};
+use crate::crd::{
+    AccessPolicySpec, DestinationPolicySpec, JwtPolicySpec, MtlsPolicySpec, TrafficRouteSpec,
+};
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
@@ -182,6 +184,13 @@ pub struct LocalInbound {
     pub address: String,
     pub port: u16,
     pub target_port: u16,
+    /// `http` or `http2` lets request-level policy apply to `target_port`.
+    #[serde(default = "tcp")]
+    pub protocol: AppProtocol,
+}
+
+fn tcp() -> AppProtocol {
+    AppProtocol::Tcp
 }
 
 fn localhost() -> String {
@@ -205,6 +214,8 @@ pub struct Mesh {
     pub access_policies: Vec<Named<AccessPolicySpec>>,
     #[serde(default)]
     pub mtls_policies: Vec<Named<MtlsPolicySpec>>,
+    #[serde(default)]
+    pub jwt_policies: Vec<Named<JwtPolicySpec>>,
     /// Meshed pods and their labels (filled by the Kubernetes source).
     #[serde(default)]
     pub workloads: Vec<Workload>,
@@ -221,6 +232,9 @@ pub struct Workload {
     pub service_account: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// The pod's IP address, to find the Service ports that target it.
+    #[serde(default)]
+    pub address: Option<IpAddr>,
 }
 
 impl Mesh {
@@ -259,6 +273,8 @@ impl Mesh {
         self.access_policies
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.mtls_policies
+            .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        self.jwt_policies
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.workloads
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));

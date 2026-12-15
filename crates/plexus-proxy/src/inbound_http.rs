@@ -1,0 +1,480 @@
+//! Inbound HTTP serving for ports checked per request: path normalization, JWT
+//! authentication, access policy per request and forwarding to the application.
+
+use std::convert::Infallible;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use http::header::{AUTHORIZATION, HOST, TE, WWW_AUTHENTICATE};
+use http::{HeaderValue, Request, Response, StatusCode, Uri, Version};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::client::conn::{http1, http2};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+
+use crate::ProxyState;
+use crate::authz::{RequestAttrs, authorize};
+use crate::cluster::{Body, BoxError};
+use crate::config::MtlsMode;
+use crate::http::{local_reply, strip_hop_by_hop};
+use crate::metrics::{ClusterLabels, ListenerLabels, RequestLabels};
+
+/// One accepted inbound connection whose requests are checked one by one.
+#[derive(Debug, Clone)]
+pub struct Conn {
+    pub listener: String,
+    /// The peer's SPIFFE ID, or `None` for plaintext.
+    pub peer: Option<String>,
+    /// The workload port the connection is for.
+    pub port: u16,
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Normalize a request path: decode percent-encoded unreserved characters,
+/// merge repeated slashes and remove `.` and `..` segments. Returns `None` for
+/// an encoded `/` or `\` or a raw `\`, which applications decode differently.
+/// Paths that do not start with `/` (such as `*`) are returned unchanged.
+pub fn normalize_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') {
+        return Some(raw.to_owned());
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            return None;
+        }
+        if b == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            let c = hi * 16 + lo;
+            if c == b'/' || c == b'\\' {
+                return None;
+            }
+            if is_unreserved(c) {
+                decoded.push(char::from(c));
+            } else {
+                decoded.push('%');
+                decoded.push(char::from(bytes[i + 1].to_ascii_uppercase()));
+                decoded.push(char::from(bytes[i + 2].to_ascii_uppercase()));
+            }
+            i += 3;
+            continue;
+        }
+        // The path came from a valid URI, so every byte is ASCII.
+        decoded.push(char::from(b));
+        i += 1;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    let mut trailing = false;
+    for seg in decoded[1..].split('/') {
+        trailing = false;
+        match seg {
+            "" => trailing = true,
+            "." => trailing = true,
+            ".." => {
+                segments.pop();
+                trailing = true;
+            }
+            s => segments.push(s),
+        }
+    }
+    let mut out = String::with_capacity(decoded.len());
+    out.push('/');
+    out.push_str(&segments.join("/"));
+    if trailing && !segments.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// A stream that first yields bytes already read from `inner`.
+pub struct Rewind<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> Rewind<S> {
+    pub fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.prefix.len() {
+            let n = buf.remaining().min(this.prefix.len() - this.pos);
+            buf.put_slice(&this.prefix[this.pos..this.pos + n]);
+            this.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Connections to the application for one downstream connection.
+struct AppClient {
+    addr: SocketAddr,
+    h1_idle: Mutex<Vec<http1::SendRequest<Body>>>,
+    h2: tokio::sync::Mutex<Option<http2::SendRequest<Body>>>,
+}
+
+impl AppClient {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            h1_idle: Mutex::new(Vec::new()),
+            h2: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<http1::SendRequest<Body>>> {
+        self.h1_idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn connect(&self) -> Result<TokioIo<TcpStream>, String> {
+        let tcp = TcpStream::connect(self.addr)
+            .await
+            .map_err(|e| format!("application {}: {e}", self.addr))?;
+        let _ = tcp.set_nodelay(true);
+        Ok(TokioIo::new(tcp))
+    }
+
+    async fn send(&self, req: Request<Body>) -> Result<Response<Incoming>, String> {
+        if req.version() == Version::HTTP_2 {
+            let mut sender = {
+                let mut h2 = self.h2.lock().await;
+                match h2.as_ref().filter(|s| !s.is_closed()) {
+                    Some(s) => s.clone(),
+                    None => {
+                        let (s, conn) =
+                            http2::handshake(TokioExecutor::new(), self.connect().await?)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        tokio::spawn(conn);
+                        *h2 = Some(s.clone());
+                        s
+                    }
+                }
+            };
+            sender.ready().await.map_err(|e| e.to_string())?;
+            return sender.send_request(req).await.map_err(|e| e.to_string());
+        }
+        let idle = {
+            let mut idle = self.idle();
+            idle.retain(|s| !s.is_closed());
+            idle.iter()
+                .position(http1::SendRequest::is_ready)
+                .map(|i| idle.swap_remove(i))
+        };
+        let mut sender = match idle {
+            Some(s) => s,
+            None => {
+                let (s, conn) = http1::handshake(self.connect().await?)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::spawn(conn);
+                s
+            }
+        };
+        let fut = sender.send_request(req);
+        self.idle().push(sender);
+        fut.await.map_err(|e| e.to_string())
+    }
+}
+
+struct Ctx {
+    conn: Conn,
+    app: AppClient,
+}
+
+/// Serve HTTP/1.1 or h2c on `io`, checking every request. A plaintext connection
+/// is closed when the mTLS mode becomes STRICT.
+pub async fn serve<IO>(
+    state: Arc<ProxyState>,
+    conn: Conn,
+    io: IO,
+    mut changes: tokio::sync::watch::Receiver<u64>,
+) where
+    IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let plaintext = conn.peer.is_none();
+    let ctx = Arc::new(Ctx {
+        app: AppClient::new(SocketAddr::from((Ipv4Addr::LOCALHOST, conn.port))),
+        conn,
+    });
+    let svc_state = state.clone();
+    let service = service_fn(move |req: Request<Incoming>| {
+        let state = svc_state.clone();
+        let ctx = ctx.clone();
+        async move { Ok::<_, Infallible>(handle(&state, &ctx, req).await) }
+    });
+    let builder = auto::Builder::new(TokioExecutor::new());
+    let serving = builder.serve_connection(TokioIo::new(io), service);
+    let revoked = async {
+        while plaintext && changes.changed().await.is_ok() {
+            if state.config.load().inbound.mtls_mode == MtlsMode::Strict {
+                tracing::debug!("plaintext connection closed: mode is STRICT");
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        r = serving => if let Err(e) = r {
+            tracing::debug!(error = %e, "inbound HTTP connection ended with error");
+        },
+        () = revoked => {}
+    }
+}
+
+async fn handle(state: &ProxyState, ctx: &Ctx, req: Request<Incoming>) -> Response<Body> {
+    let started = Instant::now();
+    let cluster = format!("inbound|{}", ctx.conn.port);
+    let resp = check_and_forward(state, ctx, req).await;
+    state
+        .metrics
+        .requests
+        .get_or_create(&RequestLabels {
+            listener: ctx.conn.listener.clone(),
+            cluster: cluster.clone(),
+            code: resp.status().as_u16(),
+        })
+        .inc();
+    state
+        .metrics
+        .request_duration
+        .get_or_create(&ClusterLabels { cluster })
+        .observe(started.elapsed().as_secs_f64());
+    resp
+}
+
+fn bearer(v: &HeaderValue) -> Option<&str> {
+    let v = v.to_str().ok()?.trim();
+    let (scheme, token) = v.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|t| !t.is_empty())
+}
+
+fn reject_token(state: &ProxyState, ctx: &Ctx, reason: &str) -> Response<Body> {
+    state
+        .metrics
+        .jwt_rejected
+        .get_or_create(&ListenerLabels {
+            listener: ctx.conn.listener.clone(),
+        })
+        .inc();
+    tracing::debug!(listener = %ctx.conn.listener, port = ctx.conn.port, reason, "request with an invalid token");
+    let mut r = local_reply(StatusCode::UNAUTHORIZED, "invalid token");
+    r.headers_mut().insert(
+        WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer error=\"invalid_token\""),
+    );
+    r
+}
+
+async fn check_and_forward(
+    state: &ProxyState,
+    ctx: &Ctx,
+    req: Request<Incoming>,
+) -> Response<Body> {
+    let snapshot = state.config.load_full();
+    let inbound = &snapshot.inbound;
+    let Some(path) = normalize_path(req.uri().path()) else {
+        return local_reply(StatusCode::BAD_REQUEST, "invalid request path");
+    };
+
+    let mut principal = None;
+    if !inbound.jwt_issuers.is_empty() {
+        let mut values = req.headers().get_all(AUTHORIZATION).iter();
+        match (values.next(), values.next()) {
+            (None, _) => {}
+            (Some(_), Some(_)) => {
+                return reject_token(state, ctx, "more than one Authorization header");
+            }
+            (Some(v), None) => {
+                if let Some(token) = bearer(v) {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    match plexus_identity::jwt::verify(&inbound.jwt_issuers, token, now) {
+                        Ok(v) => principal = Some(v.principal()),
+                        Err(e) => return reject_token(state, ctx, &e.to_string()),
+                    }
+                }
+            }
+        }
+    }
+
+    let attrs = RequestAttrs {
+        method: req.method().as_str(),
+        path: &path,
+        headers: req.headers(),
+        principal: principal.as_deref(),
+    };
+    if let Err(reason) = authorize(
+        &inbound.access_policies,
+        ctx.conn.peer.as_deref(),
+        ctx.conn.port,
+        Some(&attrs),
+    ) {
+        state
+            .metrics
+            .authz_denied
+            .get_or_create(&ListenerLabels {
+                listener: ctx.conn.listener.clone(),
+            })
+            .inc();
+        tracing::debug!(listener = %ctx.conn.listener, peer = ctx.conn.peer.as_deref().unwrap_or(""), port = ctx.conn.port, path, %reason, "request refused by policy");
+        return local_reply(StatusCode::FORBIDDEN, "access denied");
+    }
+    drop(snapshot);
+    forward(ctx, req, &path).await
+}
+
+async fn forward(ctx: &Ctx, req: Request<Incoming>, path: &str) -> Response<Body> {
+    let (mut parts, body) = req.into_parts();
+    let wants_trailers = parts
+        .headers
+        .get(TE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("trailers"))
+        });
+    strip_hop_by_hop(&mut parts.headers);
+    let path_and_query = match parts.uri.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_owned(),
+    };
+    let uri = if parts.version == Version::HTTP_2 {
+        if wants_trailers {
+            parts
+                .headers
+                .insert(TE, HeaderValue::from_static("trailers"));
+        }
+        let authority = parts
+            .uri
+            .authority()
+            .map(|a| a.as_str().to_owned())
+            .or_else(|| {
+                parts
+                    .headers
+                    .get(HOST)
+                    .and_then(|h| h.to_str().ok())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "localhost".into());
+        Uri::builder()
+            .scheme("http")
+            .authority(authority)
+            .path_and_query(path_and_query)
+            .build()
+    } else {
+        parts.version = Version::HTTP_11;
+        path_and_query.parse::<Uri>().map_err(Into::into)
+    };
+    let Ok(uri) = uri else {
+        return local_reply(StatusCode::BAD_REQUEST, "invalid request target");
+    };
+    parts.uri = uri;
+    let req = Request::from_parts(
+        parts,
+        body.map_err(|e| Box::new(e) as BoxError).boxed_unsync(),
+    );
+    match ctx.app.send(req).await {
+        Ok(resp) => {
+            let (mut parts, body) = resp.into_parts();
+            strip_hop_by_hop(&mut parts.headers);
+            Response::from_parts(
+                parts,
+                body.map_err(|e| Box::new(e) as BoxError).boxed_unsync(),
+            )
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "application request failed");
+            local_reply(StatusCode::BAD_GATEWAY, "application unavailable")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: Paths are normalized before matching
+    #[test]
+    fn paths_are_normalized() {
+        let n = |p: &str| normalize_path(p);
+        assert_eq!(n("/public/../admin").as_deref(), Some("/admin"));
+        assert_eq!(n("//admin").as_deref(), Some("/admin"));
+        assert_eq!(n("/%61dmin").as_deref(), Some("/admin"));
+        assert_eq!(n("/a/./b/%2e%2E/c").as_deref(), Some("/a/c"));
+        assert_eq!(n("/a/b/").as_deref(), Some("/a/b/"));
+        assert_eq!(n("/a/b/..").as_deref(), Some("/a/"));
+        assert_eq!(n("/../../x").as_deref(), Some("/x"));
+        assert_eq!(n("/").as_deref(), Some("/"));
+        assert_eq!(n("/%7euser/a%20b").as_deref(), Some("/~user/a%20b"));
+        assert_eq!(n("/a%2fb"), None, "encoded slash");
+        assert_eq!(n("/a%5Cb"), None, "encoded backslash");
+        assert_eq!(n("/a\\b"), None, "raw backslash");
+        assert_eq!(n("/50%").as_deref(), Some("/50%"));
+        assert_eq!(n("*").as_deref(), Some("*"));
+    }
+}

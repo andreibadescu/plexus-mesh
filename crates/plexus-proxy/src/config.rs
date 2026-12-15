@@ -1,7 +1,7 @@
 //! The proxy's validated config model, converted from PXDS protobuf.
 //! Conversion fails (and the proxy NACKs) when any reference does not resolve.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,6 +64,22 @@ pub struct InboundCfg {
     pub mtls_mode: MtlsMode,
     pub trust_domain: String,
     pub access_policies: Vec<AccessPolicyCfg>,
+    /// Workload ports that carry HTTP.
+    pub http_ports: BTreeSet<u16>,
+    pub jwt_issuers: Vec<plexus_identity::jwt::Issuer>,
+}
+
+impl InboundCfg {
+    /// Whether connections to `port` are served as HTTP and checked per request:
+    /// an HTTP port, with JWT issuers or a policy rule that has request fields.
+    pub fn checks_requests(&self, port: u16) -> bool {
+        self.http_ports.contains(&port)
+            && (!self.jwt_issuers.is_empty()
+                || self
+                    .access_policies
+                    .iter()
+                    .any(|p| p.rules.iter().any(AccessRuleCfg::has_request_fields)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -77,12 +93,34 @@ pub struct AccessPolicyCfg {
 pub struct AccessRuleCfg {
     pub from: Vec<AccessSourceCfg>,
     pub ports: Vec<u16>,
+    /// Uppercase HTTP methods.
+    pub methods: Vec<String>,
+    pub paths: Vec<String>,
+    pub headers: Vec<HeaderConditionCfg>,
+}
+
+impl AccessRuleCfg {
+    /// Whether the rule needs HTTP request details to be evaluated.
+    pub fn has_request_fields(&self) -> bool {
+        !self.methods.is_empty()
+            || !self.paths.is_empty()
+            || !self.headers.is_empty()
+            || self.from.iter().any(|s| !s.request_principals.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct AccessSourceCfg {
     pub principals: Vec<String>,
     pub namespaces: Vec<String>,
+    pub request_principals: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeaderConditionCfg {
+    /// Lowercase header name.
+    pub name: String,
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -330,6 +368,19 @@ impl TryFrom<pb::ProxyConfig> for Config {
                     .into_iter()
                     .map(convert_access_policy)
                     .collect::<Result<_, _>>()?,
+                http_ports: i
+                    .http_ports
+                    .iter()
+                    .map(|&p| port("inbound HTTP ports", p))
+                    .collect::<Result<_, _>>()?,
+                jwt_issuers: i
+                    .jwt_issuers
+                    .iter()
+                    .map(|j| {
+                        plexus_identity::jwt::Issuer::new(&j.issuer, &j.audiences, &j.jwks)
+                            .map_err(|e| ConfigError(format!("JWT issuer {:?}: {e}", j.issuer)))
+                    })
+                    .collect::<Result<_, _>>()?,
                 trust_domain: i.trust_domain,
             },
         };
@@ -369,8 +420,27 @@ fn convert_access_policy(p: pb::AccessPolicy) -> Result<AccessPolicyCfg, ConfigE
                     .map(|s| AccessSourceCfg {
                         principals: s.principals,
                         namespaces: s.namespaces,
+                        request_principals: s.request_principals,
                     })
                     .collect(),
+                methods: r.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
+                paths: r.paths,
+                headers: r
+                    .headers
+                    .into_iter()
+                    .map(|h| {
+                        http::HeaderName::try_from(h.name.as_str()).map_err(|_| {
+                            ConfigError(format!(
+                                "access policy {}: invalid header name {:?}",
+                                p.name, h.name
+                            ))
+                        })?;
+                        Ok(HeaderConditionCfg {
+                            name: h.name.to_ascii_lowercase(),
+                            values: h.values,
+                        })
+                    })
+                    .collect::<Result<_, ConfigError>>()?,
             })
         })
         .collect::<Result<_, ConfigError>>()?;

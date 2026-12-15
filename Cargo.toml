@@ -29,6 +29,7 @@ plexus-echo = { path = "crates/plexus-echo" }
 
 anyhow = "1.0.100"
 arc-swap = "1.7"
+base64 = "0.22"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 fastrand = "2.3"

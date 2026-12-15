@@ -67,7 +67,7 @@ pub fn local_reply(status: StatusCode, msg: &str) -> Response<Body> {
     resp
 }
 
-fn strip_hop_by_hop(headers: &mut HeaderMap) {
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let listed: Vec<HeaderName> = headers
         .get_all(CONNECTION)
         .iter()

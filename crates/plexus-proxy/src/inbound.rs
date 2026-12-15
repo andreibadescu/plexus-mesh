@@ -1,6 +1,7 @@
 //! Inbound listener: mesh mTLS termination with ALPN detection, STRICT or PERMISSIVE.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use plexus_identity::{MESH_ALPN, peer_identity};
@@ -83,7 +84,7 @@ fn count(state: &ProxyState, listener: &str, mtls: &str, peer: &str) {
 }
 
 pub async fn handle(
-    state: &ProxyState,
+    state: &Arc<ProxyState>,
     cfg: &ListenerCfg,
     target_port: Option<u16>,
     mut stream: TcpStream,
@@ -99,7 +100,14 @@ pub async fn handle(
     let snapshot = state.config.load_full();
     let mode = snapshot.inbound.mtls_mode;
     let policies = &snapshot.inbound.access_policies;
-    let denied = |peer: Option<&str>| match crate::authz::authorize(policies, peer, port) {
+    // HTTP ports with request-level rules or JWT issuers are checked per request.
+    let per_request = snapshot.inbound.checks_requests(port);
+    let conn = |peer: Option<&str>| crate::inbound_http::Conn {
+        listener: cfg.name.clone(),
+        peer: peer.map(str::to_owned),
+        port,
+    };
+    let denied = |peer: Option<&str>| match crate::authz::authorize(policies, peer, port, None) {
         Ok(()) => false,
         Err(reason) => {
             state
@@ -135,12 +143,20 @@ pub async fn handle(
             };
             let peer = peer_identity(tls.get_ref().1).unwrap_or_default();
             count(state, &cfg.name, "true", &peer);
-            if denied(Some(peer.as_str()).filter(|p| !p.is_empty())) {
+            let peer = Some(peer.as_str()).filter(|p| !p.is_empty());
+            if per_request {
+                crate::inbound_http::serve(state.clone(), conn(peer), tls, changes).await;
+                return;
+            }
+            if denied(peer) {
                 return;
             }
             if let Ok(mut app) = TcpStream::connect(target).await {
-                let peer = Some(peer.as_str()).filter(|p| !p.is_empty());
-                relay(state, &cfg.name, peer, port, changes, &mut tls, &mut app).await;
+                let at_accept = (port, per_request);
+                relay(
+                    state, &cfg.name, peer, at_accept, changes, &mut tls, &mut app,
+                )
+                .await;
             }
         }
         Sniffed::Other(_) if mode == MtlsMode::Strict => {
@@ -149,25 +165,42 @@ pub async fn handle(
         }
         Sniffed::Other(buf) => {
             count(state, &cfg.name, "false", "");
+            // Application TLS cannot be parsed, so it gets the per-connection check.
+            if per_request && buf.first() != Some(&TLS_HANDSHAKE_RECORD) {
+                let io = crate::inbound_http::Rewind::new(buf, stream);
+                crate::inbound_http::serve(state.clone(), conn(None), io, changes).await;
+                return;
+            }
             if denied(None) {
                 return;
             }
             if let Ok(mut app) = TcpStream::connect(target).await
                 && app.write_all(&buf).await.is_ok()
             {
-                relay(state, &cfg.name, None, port, changes, &mut stream, &mut app).await;
+                let at_accept = (port, per_request);
+                relay(
+                    state,
+                    &cfg.name,
+                    None,
+                    at_accept,
+                    changes,
+                    &mut stream,
+                    &mut app,
+                )
+                .await;
             }
         }
     }
 }
 
 /// Relay until either side closes, or until a new config no longer admits this
-/// connection (an access policy now refuses it, or plaintext under STRICT).
+/// connection (an access policy now refuses it, or plaintext under STRICT), or
+/// its port is now checked per request, so the client reconnects and gets that.
 async fn relay<A, B>(
     state: &ProxyState,
     listener: &str,
     peer: Option<&str>,
-    port: u16,
+    (port, checked_per_request): (u16, bool),
     mut changes: tokio::sync::watch::Receiver<u64>,
     a: &mut A,
     b: &mut B,
@@ -178,10 +211,18 @@ async fn relay<A, B>(
     let revoked = async {
         while changes.changed().await.is_ok() {
             let snapshot = state.config.load();
+            if !checked_per_request && snapshot.inbound.checks_requests(port) {
+                tracing::debug!(
+                    listener,
+                    port,
+                    "open connection closed: requests are now checked"
+                );
+                return;
+            }
             let plaintext_refused =
                 peer.is_none() && snapshot.inbound.mtls_mode == MtlsMode::Strict;
             let refused =
-                crate::authz::authorize(&snapshot.inbound.access_policies, peer, port).err();
+                crate::authz::authorize(&snapshot.inbound.access_policies, peer, port, None).err();
             if plaintext_refused || refused.is_some() {
                 state
                     .metrics

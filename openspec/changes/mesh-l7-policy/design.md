@@ -15,10 +15,10 @@
 
 ## Selection (control plane)
 
-- JWT issuers: `JwtPolicy` objects in the workload's namespace or the root
-  namespace whose selector matches, in namespace and name order. An issuer whose
-  key set does not parse is dropped with a warning. The first policy that names
-  an issuer wins.
+- JWT issuers: `JwtPolicy` objects whose selector matches, first those in the
+  workload's namespace, then those in the root namespace, each in name order. An
+  issuer whose key set does not parse is dropped with a warning. The first policy
+  that names an issuer wins, so a namespace policy overrides a root one.
 - HTTP ports: for a local proxy, the target ports of inbound listeners declared
   `protocol: http`. For a pod, the target ports of Services whose endpoints have
   the pod's address, if every Service port that targets that port is HTTP. The

@@ -54,6 +54,7 @@ pub struct Metrics {
     pub ejections: Family<ClusterLabels, Counter>,
     pub tcp_connections: Family<TcpLabels, Counter>,
     pub authz_denied: Family<ListenerLabels, Counter>,
+    pub jwt_rejected: Family<ListenerLabels, Counter>,
     pub config_version: Family<VersionLabels, Gauge>,
     pub config_nacks: Counter,
     pub cert_expiry: Gauge,
@@ -73,6 +74,7 @@ impl Default for Metrics {
         let ejections = Family::<ClusterLabels, Counter>::default();
         let tcp_connections = Family::<TcpLabels, Counter>::default();
         let authz_denied = Family::<ListenerLabels, Counter>::default();
+        let jwt_rejected = Family::<ListenerLabels, Counter>::default();
         let config_version = Family::<VersionLabels, Gauge>::default();
         let config_nacks = Counter::default();
         let cert_expiry = Gauge::default();
@@ -108,8 +110,13 @@ impl Default for Metrics {
         );
         registry.register(
             "plexus_authz_denied",
-            "Inbound connections refused by access policies",
+            "Inbound connections or requests refused by access policies",
             authz_denied.clone(),
+        );
+        registry.register(
+            "plexus_jwt_rejected",
+            "Inbound requests rejected for an invalid bearer token",
+            jwt_rejected.clone(),
         );
         registry.register(
             "plexus_config_version_info",
@@ -135,6 +142,7 @@ impl Default for Metrics {
             ejections,
             tcp_connections,
             authz_denied,
+            jwt_rejected,
             config_version,
             config_nacks,
             cert_expiry,

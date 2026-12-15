@@ -35,6 +35,18 @@ enum Command {
         #[arg(long)]
         connect: Option<std::net::SocketAddr>,
     },
+    /// Generate a signing key, then print its JSON Web Key Set and a token, one per line.
+    MintJwt {
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        audience: String,
+        /// Token lifetime in seconds; negative values give an expired token.
+        #[arg(long, default_value_t = 3600, allow_hyphen_values = true)]
+        ttl: i64,
+    },
 }
 
 fn parse_header(s: &str) -> Result<(String, String), String> {
@@ -72,6 +84,17 @@ async fn main() -> Result<()> {
             let reply = plexus_echo::get(addr, &authority, &path, &[]).await?;
             println!("{}", reply.status);
             print!("{}", reply.body);
+            Ok(())
+        }
+        Command::MintJwt {
+            issuer,
+            subject,
+            audience,
+            ttl,
+        } => {
+            let signer = plexus_echo::jwt::Signer::generate("mint")?;
+            println!("{}", signer.jwks());
+            println!("{}", signer.token(&issuer, &subject, &audience, ttl)?);
             Ok(())
         }
     }

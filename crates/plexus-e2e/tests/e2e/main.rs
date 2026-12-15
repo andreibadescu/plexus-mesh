@@ -8,4 +8,5 @@ mod access_policy;
 mod common;
 mod config_distribution;
 mod proxy_traffic;
+mod request_policy;
 mod workload_identity;

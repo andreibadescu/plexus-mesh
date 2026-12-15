@@ -1687,12 +1687,15 @@ name = "plexus-echo"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ring",
+ "serde_json",
  "tokio",
 ]
 
@@ -1702,11 +1705,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "base64 0.22.1",
  "rcgen",
  "ring",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
+ "serde",
+ "serde_json",
  "thiserror",
  "time",
  "tokio",

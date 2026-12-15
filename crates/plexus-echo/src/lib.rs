@@ -3,7 +3,10 @@
 //! The server answers with its name. Request headers change its behaviour:
 //! `x-echo-delay-ms`, `x-echo-status` and `x-echo-fail-first: <key>` (503 on
 //! the first request carrying that key, then 200) and `x-echo-expect-host: <host>`
-//! (400 unless the Host header is exactly that).
+//! (400 unless the Host header is exactly that). Replies carry the request
+//! path and query in `x-echo-path`.
+
+pub mod jwt;
 
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
@@ -83,6 +86,10 @@ async fn respond(
         status = 400;
     }
     let version = format!("{:?}", req.version());
+    let path = req
+        .uri()
+        .path_and_query()
+        .map_or_else(String::new, |p| p.as_str().to_owned());
     let _ = req.into_body().collect().await;
     stats.in_flight.fetch_sub(1, Ordering::AcqRel);
     let mut resp = Response::new(Full::new(Bytes::from(name.to_owned())));
@@ -93,6 +100,9 @@ async fn respond(
     }
     if let Ok(v) = version.parse() {
         h.insert("x-echo-protocol", v);
+    }
+    if let Ok(v) = path.parse() {
+        h.insert("x-echo-path", v);
     }
     resp
 }
@@ -169,12 +179,26 @@ pub async fn get(
     path: &str,
     headers: &[(&str, &str)],
 ) -> Result<Reply> {
+    request(addr, http::Method::GET, host, path, headers).await
+}
+
+/// One HTTP/1.1 request without a body to `addr` with the given Host and headers.
+pub async fn request(
+    addr: SocketAddr,
+    method: http::Method,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<Reply> {
     let stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connect {addr}"))?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(conn);
-    let mut req = Request::get(path).header(http::header::HOST, host);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(http::header::HOST, host);
     for (k, v) in headers {
         req = req.header(*k, *v);
     }

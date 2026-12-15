@@ -278,17 +278,89 @@ pub fn workload_labels(mesh: &Mesh, node: &pb::Node) -> Labels<String, String> {
     if let Some(p) = local_proxy(mesh, node) {
         return p.labels.clone();
     }
-    // The pod name comes from the proxy, so it only counts when the pod runs
-    // as the service account the proxy authenticated with.
-    mesh.workloads
-        .iter()
-        .find(|w| {
-            w.namespace == node.namespace
-                && w.name == node.pod_name
-                && w.service_account.as_deref() == Some(node.service_account.as_str())
-        })
+    bound_workload(mesh, node)
         .map(|w| w.labels.clone())
         .unwrap_or_default()
+}
+
+/// The meshed pod behind `node`. The pod name comes from the proxy, so it only
+/// counts when the pod runs as the service account the proxy authenticated with.
+fn bound_workload<'a>(mesh: &'a Mesh, node: &pb::Node) -> Option<&'a crate::model::Workload> {
+    mesh.workloads.iter().find(|w| {
+        w.namespace == node.namespace
+            && w.name == node.pod_name
+            && w.service_account.as_deref() == Some(node.service_account.as_str())
+    })
+}
+
+/// Workload ports that carry HTTP: the target ports of a local proxy's HTTP
+/// inbound listeners, or the pod ports that only HTTP Service ports target.
+pub fn http_ports_for(mesh: &Mesh, node: &pb::Node) -> Vec<u32> {
+    if let Some(local) = local_proxy(mesh, node) {
+        let ports: BTreeSet<u32> = local
+            .inbound
+            .iter()
+            .filter(|i| i.protocol.is_http())
+            .map(|i| u32::from(i.target_port))
+            .collect();
+        return ports.into_iter().collect();
+    }
+    let Some(addr) = bound_workload(mesh, node).and_then(|w| w.address) else {
+        return Vec::new();
+    };
+    let mut http: BTreeMap<u16, bool> = BTreeMap::new();
+    for svc in mesh
+        .services
+        .iter()
+        .filter(|s| s.namespace == node.namespace)
+    {
+        for e in svc.endpoints.iter().filter(|e| e.address == addr) {
+            for sp in &svc.ports {
+                *http.entry(e.target_port(sp)).or_insert(true) &= sp.protocol.is_http();
+            }
+        }
+    }
+    http.into_iter()
+        .filter(|(_, is_http)| *is_http)
+        .map(|(port, _)| u32::from(port))
+        .collect()
+}
+
+/// JWT issuers of the JwtPolicy objects selecting the workload: its namespace's,
+/// then the root namespace's, each in name order. Issuers with an invalid key set
+/// are dropped; the first policy that names an issuer wins, so a namespace policy
+/// overrides a root one.
+pub fn jwt_issuers_for(
+    mesh: &Mesh,
+    namespace: &str,
+    labels: &Labels<String, String>,
+) -> Vec<pb::JwtIssuer> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let root = mesh.settings.root_namespace.as_str();
+    let selected = mesh
+        .jwt_policies
+        .iter()
+        .filter(|p| p.namespace == namespace && p.spec.selector.matches(labels))
+        .chain(mesh.jwt_policies.iter().filter(|p| {
+            namespace != root && p.namespace == root && p.spec.selector.matches(labels)
+        }));
+    for p in selected {
+        for i in &p.spec.issuers {
+            if let Err(e) = plexus_identity::jwt::Issuer::new(&i.issuer, &i.audiences, &i.jwks) {
+                tracing::warn!(policy = %format!("{}/{}", p.namespace, p.name), issuer = %i.issuer, "skipping issuer: {e}");
+                continue;
+            }
+            if seen.insert(i.issuer.clone()) {
+                out.push(pb::JwtIssuer {
+                    issuer: i.issuer.clone(),
+                    audiences: i.audiences.clone(),
+                    jwks: i.jwks.clone(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The local proxy entry for `node`, honouring its optional service account.
@@ -347,9 +419,20 @@ pub fn access_policies_for(
                         .map(|s| pb::AccessSource {
                             principals: s.principals.clone(),
                             namespaces: s.namespaces.clone(),
+                            request_principals: s.request_principals.clone(),
                         })
                         .collect(),
                     ports: r.ports.iter().map(|p| u32::from(*p)).collect(),
+                    methods: r.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
+                    paths: r.paths.clone(),
+                    headers: r
+                        .headers
+                        .iter()
+                        .map(|(name, values)| pb::HeaderCondition {
+                            name: name.to_ascii_lowercase(),
+                            values: values.clone(),
+                        })
+                        .collect(),
                 })
                 .collect(),
         })
@@ -501,6 +584,8 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
             .into(),
             trust_domain: mesh.settings.trust_domain.clone(),
             access_policies: access_policies_for(mesh, namespace, &labels),
+            http_ports: http_ports_for(mesh, node),
+            jwt_issuers: jwt_issuers_for(mesh, namespace, &labels),
         }),
     }
 }
@@ -677,6 +762,107 @@ workloads:
             pb::MtlsMode::Permissive,
             "mesh default"
         );
+    }
+
+    /// Scenario: HTTP ports and JWT issuers reach the selected proxy
+    #[test]
+    fn http_ports_and_jwt_issuers_reach_the_selected_proxy() {
+        const JWKS: &str = r#"{"keys":[{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}]}"#;
+        let mut m: Mesh = serde_yaml::from_str(&format!(
+            r#"
+services:
+  - name: api
+    namespace: shop
+    ports: [{{ name: http, port: 80, protocol: http }}, {{ name: metrics, port: 9090, protocol: tcp }}]
+    endpoints: [{{ address: 10.0.0.5, ports: {{ http: 8080, metrics: 9090 }}, serviceAccount: api, mesh: true }}]
+  - name: api-grpc
+    namespace: shop
+    ports: [{{ name: grpc, port: 81, protocol: http2 }}, {{ name: raw, port: 82, protocol: tcp }}]
+    endpoints: [{{ address: 10.0.0.5, ports: {{ grpc: 8081, raw: 8080 }}, serviceAccount: api, mesh: true }}]
+  - name: web
+    namespace: shop
+    ports: [{{ name: http, port: 80, protocol: http }}]
+    endpoints: [{{ address: 10.0.0.6, port: 7070, serviceAccount: web, mesh: true }}]
+jwtPolicies:
+  - name: a-users
+    namespace: shop
+    spec:
+      selector: {{ matchLabels: {{ app: api }} }}
+      issuers:
+        - {{ issuer: https://users.example.com, audiences: [api], jwks: '{JWKS}' }}
+        - {{ issuer: https://broken.example.com, jwks: '{{"keys":[]}}' }}
+  - name: mesh
+    namespace: plexus-system
+    spec:
+      issuers:
+        - {{ issuer: https://users.example.com, jwks: '{JWKS}' }}
+        - {{ issuer: https://ops.example.com, jwks: '{JWKS}' }}
+  - name: web-only
+    namespace: shop
+    spec: {{ selector: {{ matchLabels: {{ app: web }} }}, issuers: [{{ issuer: https://web.example.com, jwks: '{JWKS}' }}] }}
+accessPolicies:
+  - name: api
+    namespace: shop
+    spec:
+      selector: {{ matchLabels: {{ app: api }} }}
+      rules:
+        - from: [{{ requestPrincipals: ["https://users.example.com/*"] }}]
+          methods: [get]
+          paths: ["/public/*"]
+          headers: {{ X-Tenant: [a, "b*"] }}
+workloads:
+  - {{ namespace: shop, name: api-1, serviceAccount: api, labels: {{ app: api }}, address: 10.0.0.5 }}
+proxies:
+  - id: local
+    namespace: shop
+    inbound:
+      - {{ name: in-http, port: 15101, targetPort: 9001, protocol: http }}
+      - {{ name: in-tcp, port: 15102, targetPort: 9002 }}
+"#
+        ))
+        .unwrap();
+        m.normalize();
+        let api = proxy_config(&m, &node("api-1.shop", "shop"))
+            .inbound
+            .unwrap();
+        assert_eq!(
+            api.http_ports,
+            [8081],
+            "8080 is also targeted by a TCP port, 9090 is TCP, 7070 is another pod's"
+        );
+        let issuers: Vec<(&str, &[String])> = api
+            .jwt_issuers
+            .iter()
+            .map(|i| (i.issuer.as_str(), i.audiences.as_slice()))
+            .collect();
+        assert_eq!(
+            issuers,
+            [
+                ("https://users.example.com", &["api".to_owned()][..]),
+                ("https://ops.example.com", &[][..]),
+            ],
+            "namespace policies before root ones, first issuer wins, broken key set dropped"
+        );
+        let rule = &api.access_policies[0].rules[0];
+        assert_eq!(rule.methods, ["GET"]);
+        assert_eq!(rule.paths, ["/public/*"]);
+        assert_eq!(rule.headers[0].name, "x-tenant");
+        assert_eq!(rule.headers[0].values, ["a", "b*"]);
+        assert_eq!(
+            rule.from[0].request_principals,
+            ["https://users.example.com/*"]
+        );
+
+        let spoof = pb::Node {
+            service_account: "web".into(),
+            ..node("api-1.shop", "shop")
+        };
+        let spoofed = proxy_config(&m, &spoof).inbound.unwrap();
+        assert!(spoofed.http_ports.is_empty(), "ports need the bound pod");
+        let local = proxy_config(&m, &node("local", "shop")).inbound.unwrap();
+        assert_eq!(local.http_ports, [9001]);
+        plexus_proxy::config::Config::try_from(proxy_config(&m, &node("api-1.shop", "shop")))
+            .unwrap();
     }
 
     fn mesh() -> Mesh {

@@ -7,6 +7,7 @@ pub mod config;
 pub mod control;
 pub mod http;
 pub mod inbound;
+pub mod inbound_http;
 pub mod iptables;
 pub mod listener;
 pub mod metrics;

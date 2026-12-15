@@ -173,7 +173,8 @@ impl WorkloadSelector {
     }
 }
 
-/// Who may connect to the selected workloads, checked per connection.
+/// Who may call the selected workloads: per connection, or per request for rules
+/// with request fields on HTTP ports.
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[kube(
     group = "mesh.plexus.dev",
@@ -211,6 +212,26 @@ pub struct AccessRule {
     #[serde(default)]
     #[schemars(inner(range(min = 1)))]
     pub ports: Vec<u16>,
+    /// HTTP methods; empty matches every method. Checked per request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// Request paths, exact or with a `*` prefix or suffix wildcard. Checked per request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Header name to allowed values (same wildcards; `*` only asks for presence).
+    /// Every listed header must match. Checked per request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, Vec<String>>,
+}
+
+impl AccessRule {
+    /// Whether the rule needs HTTP request details to be evaluated.
+    pub fn has_request_fields(&self) -> bool {
+        !self.methods.is_empty()
+            || !self.paths.is_empty()
+            || !self.headers.is_empty()
+            || self.from.iter().any(|s| !s.request_principals.is_empty())
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
@@ -222,6 +243,9 @@ pub struct AccessSource {
     /// Peer namespaces, from the SPIFFE ID.
     #[serde(default)]
     pub namespaces: Vec<String>,
+    /// `<issuer>/<subject>` of a validated JWT, with the same wildcards. Checked per request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_principals: Vec<String>,
 }
 
 /// mTLS mode for a namespace or selected workloads.
@@ -241,6 +265,35 @@ pub struct MtlsPolicySpec {
     pub mode: crate::model::MtlsMode,
 }
 
+/// JWT issuers whose bearer tokens the selected workloads accept.
+#[derive(CustomResource, Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[kube(
+    group = "mesh.plexus.dev",
+    version = "v1alpha1",
+    kind = "JwtPolicy",
+    namespaced,
+    shortname = "jp"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct JwtPolicySpec {
+    #[serde(default)]
+    pub selector: WorkloadSelector,
+    #[serde(default)]
+    pub issuers: Vec<JwtIssuer>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JwtIssuer {
+    /// Value of the token's `iss` claim.
+    pub issuer: String,
+    /// When set, the token's `aud` must contain one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audiences: Vec<String>,
+    /// The issuer's public keys as a JSON Web Key Set.
+    pub jwks: String,
+}
+
 /// Every CRD manifest, as written to `deploy/crds.yaml`.
 pub fn manifests() -> anyhow::Result<String> {
     use kube::CustomResourceExt;
@@ -250,6 +303,7 @@ pub fn manifests() -> anyhow::Result<String> {
         DestinationPolicy::crd(),
         AccessPolicy::crd(),
         MtlsPolicy::crd(),
+        JwtPolicy::crd(),
     ] {
         out.push_str("---\n");
         out.push_str(&serde_yaml::to_string(&crd)?);
