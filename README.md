@@ -645,7 +645,7 @@ independent review, then `./flow NAME ready SHA`.
 | Ingress gateway (done) | `Gateway` listeners for HTTP and HTTPS, edge token and request checks, token hardening, connection limits |
 | Egress gateway (done) | `ExternalService`, `EGRESS` gateway listeners, host conditions, registry-only outbound policy, gateway request timeout |
 | Efficiency (done) | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
-| Ambient (done) | Node-level L4 proxy for pods without a sidecar on plexus CNI nodes: the node proxy and its control plane side ([ambient-node-proxy](openspec/changes/archive/2026-12-15-ambient-node-proxy/proposal.md)), capture, the DaemonSet, ambient pods in Kubernetes and the kind check on plexus ([ambient-capture](openspec/changes/ambient-capture/proposal.md)) |
+| Ambient (done) | Node-level L4 proxy for pods without a sidecar on plexus CNI nodes: the node proxy and its control plane side ([ambient-node-proxy](openspec/changes/archive/2026-12-15-ambient-node-proxy/proposal.md)), capture, the DaemonSet, ambient pods in Kubernetes and the kind check on plexus ([ambient-capture](openspec/changes/archive/2026-12-15-ambient-capture/proposal.md)) |
 
 ## License
 
