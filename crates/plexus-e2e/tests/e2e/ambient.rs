@@ -13,7 +13,7 @@ use plexus_api::v1::discovery_client::DiscoveryClient;
 use plexus_api::v1::{DiscoveryRequest, Node, ProxyRole, SignRequest};
 use plexus_echo::Behaviour;
 use plexus_proxy::TokenSource;
-use plexus_proxy::node::{Direction, NodeListener, NodeOptions};
+use plexus_proxy::node::{Capture, Direction, NodeListener, NodeOptions, WAIT_PROBE, WAIT_REPLY};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
@@ -135,6 +135,16 @@ impl Drop for NodeHandle {
 
 impl NodeHandle {
     fn spawn(mesh: &Mesh, name: &str, token: &str, listeners: Vec<NodeListener>) -> Self {
+        Self::spawn_with(mesh, name, token, listeners, None)
+    }
+
+    fn spawn_with(
+        mesh: &Mesh,
+        name: &str,
+        token: &str,
+        listeners: Vec<NodeListener>,
+        capture: Option<Arc<dyn Capture>>,
+    ) -> Self {
         let admin = local(free_port());
         let opts = NodeOptions {
             node_name: name.into(),
@@ -146,6 +156,8 @@ impl NodeHandle {
             admin_addr: admin,
             cert_ttl: Duration::from_secs(3600),
             listeners,
+            transparent: false,
+            capture,
         };
         let (stop, rx) = oneshot::channel();
         tokio::spawn(plexus_proxy::node::run(opts, async {
@@ -211,7 +223,7 @@ fn listener(name: &str, direction: Direction, original_dst: SocketAddr) -> NodeL
         name: name.into(),
         addr: local(free_port()),
         direction,
-        original_dst,
+        original_dst: Some(original_dst),
     }
 }
 
@@ -487,6 +499,47 @@ async fn only_the_node_proxy_of_a_pod_s_node_acts_for_it() {
         .await,
         Err(DENIED),
         "a sidecar stream keeps its namespace check"
+    );
+}
+
+/// Scenario: A node proxy gets nothing for itself
+#[tokio::test]
+async fn a_node_proxy_gets_nothing_for_itself() {
+    let s = Setup::new().await;
+    let mesh = Mesh::start(&s.yaml("", "")).await;
+    const DENIED: tonic::Code = tonic::Code::PermissionDenied;
+    for token in ["node-a-token", "unbound-node-token"] {
+        assert_eq!(
+            sign(&mesh, token, "", "").await,
+            Err(DENIED),
+            "certificate for itself with {token}"
+        );
+        assert_eq!(
+            open_stream(
+                &mesh,
+                token,
+                ProxyRole::Unspecified,
+                "plexus-system",
+                "plexus-node-x"
+            )
+            .await,
+            Err(DENIED),
+            "sidecar stream with {token}"
+        );
+    }
+    assert!(
+        sign(&mesh, "client-token", "", "")
+            .await
+            .unwrap()
+            .contains("spiffe://cluster.local/ns/demo/sa/client"),
+        "workload tokens still get their own certificate"
+    );
+    assert!(
+        sign(&mesh, "node-a-token", "demo", "client-0")
+            .await
+            .unwrap()
+            .contains("spiffe://cluster.local/ns/demo/sa/client"),
+        "and the node proxy its pods'"
     );
 }
 
@@ -893,4 +946,131 @@ async fn services_and_unknown_destinations_from_an_ambient_workload() {
             .await
             >= 1.0
     );
+}
+
+/// Records the address lists a node proxy captures.
+#[derive(Default)]
+struct RecordingCapture(std::sync::Mutex<Vec<Vec<IpAddr>>>);
+
+impl Capture for RecordingCapture {
+    fn apply(&self, addresses: &[IpAddr]) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push(addresses.to_vec());
+        Ok(())
+    }
+}
+
+impl RecordingCapture {
+    fn applied(&self) -> Vec<Vec<IpAddr>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// Scenario: The capture table follows the workload list
+#[tokio::test]
+async fn the_capture_table_follows_the_workload_list() {
+    let s = Setup::new().await;
+    let mesh = Mesh::start(&s.yaml("", "")).await;
+    let refused = Arc::new(RecordingCapture::default());
+    let _nobody = NodeHandle::spawn_with(&mesh, "a", "client-token", vec![], Some(refused.clone()));
+    let recorded = Arc::new(RecordingCapture::default());
+    let a = NodeHandle::spawn_with(
+        &mesh,
+        "a",
+        "node-a-token",
+        vec![s.to_api.clone()],
+        Some(recorded.clone()),
+    );
+    a.wait_serving(&["demo/client-0", "demo/other-0"]).await;
+    assert_eq!(recorded.applied(), [vec![ip(CLIENT_IP), ip(OTHER_IP)]]);
+    mesh.write_mesh(&s.yaml("", "").replace(
+        "  - { namespace: demo, name: other-0, serviceAccount: other, address: 127.0.0.12, node: a, ambient: true, labels: { app: other } }\n",
+        "",
+    ));
+    a.wait_serving(&["demo/client-0"]).await;
+    assert_eq!(
+        recorded.applied(),
+        [vec![ip(CLIENT_IP), ip(OTHER_IP)], vec![ip(CLIENT_IP)]]
+    );
+    assert!(
+        refused.applied().is_empty(),
+        "a node proxy without a workload list installs nothing"
+    );
+}
+
+/// Scenario: The node proxy answers the wait probe of serving workloads only
+#[tokio::test]
+async fn the_node_proxy_answers_the_wait_probe_of_serving_workloads_only() {
+    let s = Setup::new().await;
+    let mesh = Mesh::start(&s.yaml("", "")).await;
+    let probe = listener("outbound", Direction::Outbound, WAIT_PROBE);
+    let a = NodeHandle::spawn(&mesh, "a", "node-a-token", vec![probe.clone()]);
+    a.wait_serving(&["demo/client-0", "demo/other-0"]).await;
+    let answer = |from: [u8; 4]| async move {
+        let mut s = connect_from(Some(from), probe.addr).await;
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
+        buf
+    };
+    assert_eq!(answer(CLIENT_IP).await, WAIT_REPLY, "a serving workload");
+    assert_eq!(
+        answer(OTHER_IP).await,
+        WAIT_REPLY,
+        "another serving workload"
+    );
+    assert_eq!(answer([127, 0, 0, 13]).await, b"", "web-0 is not ambient");
+    assert_eq!(answer([127, 0, 0, 99]).await, b"", "an unknown address");
+    assert_eq!(
+        a.metric(&["plexus_node_unknown_connections_total"]).await,
+        0.0,
+        "probes are not counted as unknown connections"
+    );
+}
+
+/// Scenario: A removed workload's connections are closed
+#[tokio::test]
+async fn a_removed_workload_s_connections_are_closed() {
+    let s = Setup::new().await;
+    let mesh = Mesh::start(&s.yaml("", "")).await;
+    let (a, _b) = s.start(&mesh).await;
+    let mut from_other = BufReader::new(connect_from(Some(OTHER_IP), s.to_api.addr).await);
+    assert_eq!(hello(&mut from_other).await, "api 127.0.0.12 hi");
+    let mut to_other = BufReader::new(connect_from(Some(CLIENT_IP), s.to_other.addr).await);
+    assert_eq!(hello(&mut to_other).await, "other 127.0.0.11 hi");
+    let mut kept = BufReader::new(connect_from(Some(CLIENT_IP), s.to_api.addr).await);
+    assert_eq!(hello(&mut kept).await, "api 127.0.0.11 hi");
+    mesh.write_mesh(&s.yaml("", "").replace(
+        "  - { namespace: demo, name: other-0, serviceAccount: other, address: 127.0.0.12, node: a, ambient: true, labels: { app: other } }\n",
+        "",
+    ));
+    assert!(
+        closed(&mut from_other, Duration::from_secs(5)).await,
+        "the connection from the removed workload is closed"
+    );
+    assert!(
+        closed(&mut to_other, Duration::from_secs(5)).await,
+        "the connection to the removed workload is closed"
+    );
+    assert_eq!(
+        a.metric(&[
+            "plexus_node_retired_connections_total",
+            "listener=\"outbound\""
+        ])
+        .await,
+        1.0
+    );
+    assert_eq!(
+        a.metric(&[
+            "plexus_node_retired_connections_total",
+            "listener=\"outbound-other\""
+        ])
+        .await,
+        1.0
+    );
+    kept.get_mut().write_all(b"still\n").await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), kept.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line, "still\n", "client-0's own connection stays open");
 }

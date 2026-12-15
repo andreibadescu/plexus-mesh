@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs inside the disposable VM: kind cluster, plexus-mesh, demo workloads, checks.
-# Expects images.tar, crds.yaml, plexus-control.yaml, plexus-ingress.yaml,
-# plexus-egress.yaml and demo.yaml next to it.
+# Expects images.tar, plexus.yaml (the plexus CNI), cluster.yaml, crds.yaml,
+# plexus-control.yaml, plexus-node.yaml, plexus-ingress.yaml,
+# plexus-egress.yaml, demo.yaml and ambient.yaml next to it.
 set -eu
 cd "$(dirname "$0")"
 
@@ -38,8 +39,19 @@ docker run --rm --network container:plexus-netns --cap-add NET_ADMIN --cap-add N
     --entrypoint iptables-save plexus-proxy:dev -t nat > iptables-twice.txt
 docker rm -f plexus-netns >/dev/null
 
-kind create cluster --name plexus --image "${node_image}" --wait 180s
+# The ambient checks run plexus-echo from this VM inside a pod's network namespace.
+docker rm -f plexus-echo-bin >/dev/null 2>&1 || true
+docker create --name plexus-echo-bin plexus-echo:dev >/dev/null
+docker cp plexus-echo-bin:/plexus-echo ./plexus-echo >/dev/null
+docker rm plexus-echo-bin >/dev/null
+
+# plexus is the CNI: the nodes become Ready once its agents run.
+kind create cluster --name plexus --image "${node_image}" --config cluster.yaml
 kind load image-archive images.tar --name plexus
+sed -e 's#image: "ghcr.io/andreibadescu/plexus:[^"]*"#image: "plexus-cni:dev"#' \
+    -e 's#imagePullPolicy: IfNotPresent#imagePullPolicy: Never#' plexus.yaml | kubectl apply -f -
+kubectl -n kube-system rollout status ds/plexus-agent --timeout=300s
+kubectl wait --for=condition=Ready node --all --timeout=300s
 
 kubectl apply -f crds.yaml
 kubectl wait --for condition=established --timeout=60s \
@@ -669,6 +681,251 @@ EOF
     [ "${after}" -lt "${before}" ] && [ "${after}" -gt 0 ] && [ "${scopes}" -ge 1 ] && [ "${ok}" -eq 20 ]
 }
 
+# Ambient mode: node proxies on both nodes, ambient pods in namespace ambient.
+cp_node=plexus-control-plane
+worker_node=plexus-worker
+
+amb() {
+    pod=$1
+    shift
+    kubectl -n ambient exec "${pod}" -c app -- /plexus-echo "$@"
+}
+
+# amb_or_error POD ARGS...: like amb, but prints error when the command fails.
+amb_or_error() {
+    pod=$1
+    shift
+    kubectl -n ambient exec "${pod}" -c app -- /plexus-echo "$@" 2>/dev/null || echo error
+}
+
+pod_ip() {
+    kubectl -n "$1" get pod "$2" -o jsonpath='{.status.podIP}'
+}
+
+node_pod() {
+    kubectl -n plexus-system get pod -l app=plexus-node --field-selector "spec.nodeName=$1" \
+        -o jsonpath='{.items[0].metadata.name}'
+}
+
+node_stats() {
+    pod=$(node_pod "$1")
+    ns_stats plexus-system "${pod}"
+}
+
+# node_count NODE PATTERN...: the sum of the node proxy's samples whose line
+# contains every pattern.
+node_count() {
+    node=$1
+    shift
+    lines=$(node_stats "${node}" | grep '^plexus_tcp_connections_total')
+    for p in "$@"; do
+        lines=$(echo "${lines}" | grep -F -- "${p}" || true)
+    done
+    echo "${lines}" | awk '{ n += $2 } END { print n + 0 }'
+}
+
+nft_table() {
+    pod=$(node_pod "$1")
+    kubectl -n plexus-system exec "${pod}" -- nft list table ip plexus_mesh
+}
+
+ambient_setup() {
+    kubectl apply -f plexus-node.yaml
+    kubectl -n plexus-system rollout status ds/plexus-node --timeout=180s
+    kubectl apply -f ambient.yaml
+    kubectl -n ambient wait --for=condition=Ready pod --all --timeout=180s
+    kubectl -n outside wait --for=condition=Ready pod/spoofer --timeout=120s
+    kubectl get pods -n ambient -o wide
+}
+
+ambient_captured() {
+    bad=0
+    for pod in amb-client amb-local amb-remote; do
+        label=$(kubectl -n ambient get pod "${pod}" -o jsonpath='{.metadata.labels.plexus\.dev/dataplane}')
+        init=$(kubectl -n ambient get pod "${pod}" -o jsonpath='{.status.initContainerStatuses[0].name} {.status.initContainerStatuses[0].state.terminated.exitCode}')
+        node=$(kubectl -n ambient get pod "${pod}" -o jsonpath='{.spec.nodeName}')
+        ip=$(pod_ip ambient "${pod}")
+        table=$(nft_table "${node}")
+        captured=$(echo "${table}" | grep -c -w -F "${ip}" || true)
+        echo "  ${pod} on ${node} (${ip}): label ${label}, init ${init}, in the capture set: ${captured}"
+        [ "${label}" = ambient ] && [ "${init}" = "plexus-ambient-wait 0" ] && [ "${captured}" -ge 1 ] || bad=1
+    done
+    nft_table "${cp_node}" | sed 's/^/    /'
+    [ "${bad}" -eq 0 ]
+}
+
+echo_peer_count() {
+    total=0
+    for pod in $(kubectl -n demo get pod -l app=echo -o jsonpath='{.items[*].metadata.name}'); do
+        n=$(stats "${pod}" | grep 'plexus_tcp_connections_total' | grep 'mtls="true"' |
+            grep 'peer_identity="spiffe://cluster.local/ns/ambient/sa/amb-client"' | awk '{ n += $2 } END { print n + 0 }')
+        total=$((total + n))
+    done
+    echo "${total}"
+}
+
+ambient_to_sidecar() {
+    before=$(echo_peer_count)
+    out=$(amb amb-client tally http://echo.demo:8080/ --count 5)
+    echo "${out}" | sed 's/^/  /'
+    after=$(echo_peer_count)
+    echo "  echo sidecars' mTLS connections from sa/amb-client: ${before} -> ${after}"
+    ok=$(echo "${out}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
+    [ "${ok}" -eq 5 ] && [ "${after}" -gt "${before}" ]
+}
+
+sidecar_to_ambient() {
+    client_node=$(kubectl -n demo get pod -l app=client -o jsonpath='{.items[0].spec.nodeName}')
+    if [ "${client_node}" = "${worker_node}" ]; then
+        target=amb-client target_node=${cp_node}
+    else
+        target=amb-remote target_node=${worker_node}
+    fi
+    id='spiffe://cluster.local/ns/demo/sa/client'
+    before=$(node_count "${target_node}" 'listener="inbound"' 'mtls="true"' "${id}")
+    out=$(tally demo client "http://${target}.ambient:8080/" --count 5)
+    echo "${out}" | sed 's/^/  /'
+    after=$(node_count "${target_node}" 'listener="inbound"' 'mtls="true"' "${id}")
+    echo "  client on ${client_node} -> ${target} on ${target_node}; mTLS from sa/client at that node proxy: ${before} -> ${after}"
+    [ "${out}" = "5 200 ${target}" ] && [ "${after}" -gt "${before}" ]
+}
+
+ambient_two_nodes() {
+    id='spiffe://cluster.local/ns/ambient/sa/amb-client'
+    client_ip=$(pod_ip ambient amb-client)
+    before=$(node_count "${worker_node}" 'listener="inbound"' 'mtls="true"' "${id}")
+    out=$(amb amb-client peer http://amb-remote.ambient:8080/)
+    after=$(node_count "${worker_node}" 'listener="inbound"' 'mtls="true"' "${id}")
+    echo "  amb-client (${client_ip}) -> amb-remote: ${out}; mTLS from sa/amb-client at ${worker_node}: ${before} -> ${after}"
+    [ "${out}" = "200 ${client_ip}" ] && [ "${after}" -gt "${before}" ]
+}
+
+ambient_one_node() {
+    id='spiffe://cluster.local/ns/ambient/sa/amb-client'
+    client_ip=$(pod_ip ambient amb-client)
+    before=$(node_count "${cp_node}" 'listener="outbound"' 'mtls="local"' "${id}")
+    out=$(amb amb-client peer http://amb-local.ambient:8080/)
+    after=$(node_count "${cp_node}" 'listener="outbound"' 'mtls="local"' "${id}")
+    other=$(amb_or_error amb-remote peer http://amb-local.ambient:8080/ --timeout 5)
+    echo "  amb-client (${client_ip}) -> amb-local: ${out}; local connections from sa/amb-client at ${cp_node}: ${before} -> ${after}"
+    echo "  amb-remote -> amb-local, which admits only amb-client: ${other}"
+    [ "${out}" = "200 ${client_ip}" ] && [ "${after}" -gt "${before}" ] && [ "${other}" = error ]
+}
+
+ambient_plaintext() {
+    before=$(node_count "${worker_node}" 'listener="inbound"' 'mtls="rejected"')
+    out=$(tally outside outsider http://amb-remote.ambient:8080/ --count 3)
+    after=$(node_count "${worker_node}" 'listener="inbound"' 'mtls="rejected"')
+    echo "  outsider -> amb-remote: ${out}; rejected plaintext at ${worker_node}: ${before} -> ${after}"
+    [ "${out}" = "3 error" ] && [ "$((after - before))" -ge 3 ]
+}
+
+# The spoofer's network namespace, as a path inside the control-plane node.
+spoofer_netns() {
+    sandbox=$(docker exec "${cp_node}" crictl pods --name '^spoofer$' --namespace outside --state ready -q | head -1)
+    docker exec "${cp_node}" crictl inspectp -o go-template \
+        --template '{{range .info.runtimeSpec.linux.namespaces}}{{if eq .type "network"}}{{.path}}{{end}}{{end}}' "${sandbox}"
+}
+
+spoof_counter() {
+    nft_table "${cp_node}" | awk '/spoofed ambient source/ { for (i = 1; i < NF; i++) if ($i == "packets") print $(i + 1) }'
+}
+
+# spoof NETNS: call amb-local from amb-client's address inside the spoofer.
+spoof() {
+    docker exec "${cp_node}" nsenter --net="$1" /usr/local/bin/plexus-echo peer --bind "${client_ip}" \
+        --connect "${local_ip}:8080" http://amb-local.ambient:8080/ --timeout 5 2>/dev/null || echo error
+}
+
+agent_policy() {
+    kubectl -n kube-system set env ds/plexus-agent -c agent "PLEXUS_POLICY=$1" >/dev/null ||
+        echo "  could not set PLEXUS_POLICY=$1"
+    kubectl -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null ||
+        echo '  the plexus agents did not roll out'
+}
+
+ambient_spoof() {
+    id='spiffe://cluster.local/ns/ambient/sa/amb-client'
+    client_ip=$(pod_ip ambient amb-client)
+    local_ip=$(pod_ip ambient amb-local)
+    netns=$(spoofer_netns)
+    [ -n "${netns}" ] || return 1
+    docker cp ./plexus-echo "${cp_node}:/usr/local/bin/plexus-echo" || return 1
+    docker exec "${cp_node}" nsenter --net="${netns}" ip addr add "${client_ip}/32" dev eth0 || return 1
+    local_before=$(node_count "${cp_node}" 'listener="outbound"' 'mtls="local"' "${id}")
+    with_policy=$(spoof "${netns}")
+    agent_policy false
+    sleep 5
+    counter_before=$(spoof_counter)
+    without_policy=$(spoof "${netns}")
+    counter_after=$(spoof_counter)
+    agent_policy true
+    local_after=$(node_count "${cp_node}" 'listener="outbound"' 'mtls="local"' "${id}")
+    docker exec "${cp_node}" nsenter --net="${netns}" ip addr del "${client_ip}/32" dev eth0 || true
+    genuine=$(amb amb-client peer http://amb-local.ambient:8080/)
+    echo "  spoofer with amb-client's address ${client_ip} -> amb-local, policy on: ${with_policy}; policy off: ${without_policy}"
+    echo "  capture's spoofed-source drops with policy off: ${counter_before:-?} -> ${counter_after:-?}"
+    echo "  local connections from sa/amb-client at ${cp_node} during the attempts: ${local_before} -> ${local_after}"
+    echo "  amb-client itself -> amb-local afterwards: ${genuine}"
+    [ "${with_policy}" = error ] && [ "${without_policy}" = error ] &&
+        [ "${counter_after:-0}" -gt "${counter_before:-0}" ] &&
+        [ "${local_after}" -eq "${local_before}" ] && [ "${genuine}" = "200 ${client_ip}" ]
+}
+
+# Removes the node proxies, checks that ambient pods fail closed and that a new
+# one waits, then brings them back. Sets closed_ok and wait_ok.
+without_node_proxy() {
+    closed_ok=0
+    wait_ok=0
+    kubectl -n plexus-system patch ds plexus-node --type merge \
+        -p '{"spec":{"template":{"spec":{"nodeSelector":{"plexus.dev/no-node-proxy":"true"}}}}}' >/dev/null
+    i=0
+    while :; do
+        pods=$(kubectl -n plexus-system get pod -l app=plexus-node -o name)
+        [ -n "${pods}" ] || break
+        i=$((i + 1)); [ "${i}" -lt 60 ] || break
+        sleep 2
+    done
+    down=$(amb_or_error amb-client peer http://amb-remote.ambient:8080/ --timeout 5)
+    kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: { name: amb-late, namespace: ambient, labels: { app: amb-late } }
+spec:
+  nodeName: ${cp_node}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: plexus-echo:dev
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      args: [serve, --addr, "0.0.0.0:8080", --name, amb-late]
+YAML
+    sleep 20
+    waiting=$(kubectl -n ambient get pod amb-late -o jsonpath='{.status.phase} {.status.initContainerStatuses[0].name} {.status.initContainerStatuses[0].ready}')
+    running_init=$(kubectl -n ambient get pod amb-late -o jsonpath='{.status.initContainerStatuses[0].state.running.startedAt}')
+    kubectl -n plexus-system patch ds plexus-node --type merge \
+        -p '{"spec":{"template":{"spec":{"nodeSelector":{"plexus.dev/no-node-proxy":null}}}}}' >/dev/null
+    kubectl -n plexus-system rollout status ds/plexus-node --timeout=180s >/dev/null || true
+    late_ready=no
+    kubectl -n ambient wait --for=condition=Ready pod/amb-late --timeout=120s >/dev/null && late_ready=yes
+    up=$(amb_or_error amb-client peer http://amb-remote.ambient:8080/ --timeout 5)
+    client_ip=$(pod_ip ambient amb-client)
+    echo "  without node proxies: amb-client -> amb-remote: ${down}; amb-late after 20 s: ${waiting}, wait container running since ${running_init:-never}"
+    echo "  node proxies back: amb-late ready: ${late_ready}; amb-client -> amb-remote: ${up}"
+    [ "${down}" = error ] && [ "${up}" = "200 ${client_ip}" ] && closed_ok=1
+    [ "${waiting}" = "Pending plexus-ambient-wait false" ] && [ -n "${running_init}" ] &&
+        [ "${late_ready}" = yes ] && wait_ok=1
+    return 0
+}
+
 check 'Pod in an enabled namespace is injected' injected
 check 'Pod that opts out is not injected' opted_out
 check 'Kubelet probes work in STRICT mode' probes_work
@@ -679,6 +936,17 @@ check 'HTTP/2 between proxies in kind' http2_between_proxies
 check 'Non-mesh pod is rejected in STRICT mode' outsider_rejected
 check 'Unknown captured destination passes through' passthrough
 check 'Meshed client reaches a meshed pod by IP over mTLS' pod_ip_mtls
+ambient_setup
+check 'Node proxies capture their ambient pods in kind' ambient_captured
+check 'An ambient pod reaches a sidecar in kind' ambient_to_sidecar
+check 'A sidecar reaches an ambient pod in kind' sidecar_to_ambient
+check 'Ambient pods on two nodes in kind' ambient_two_nodes
+check 'Ambient pods on one node in kind' ambient_one_node
+check 'Plaintext to an ambient pod is refused in kind' ambient_plaintext
+check "A pod cannot connect with an ambient pod's address" ambient_spoof
+without_node_proxy
+check 'Capture fails closed without the node proxy in kind' test "${closed_ok}" = 1
+check 'Ambient pods wait for their node proxy in kind' test "${wait_ok}" = 1
 check 'Running init-iptables twice adds each jump once' iptables_twice
 check 'AccessPolicy refuses another meshed identity in kind' intruder_refused
 check 'Ingress gateway serves HTTP and HTTPS in kind' ingress_gateway
@@ -695,5 +963,7 @@ if [ "${failed}" -ne 0 ]; then
     kubectl -n plexus-system logs deploy/plexus-control --tail=50 || true
     kubectl -n demo logs deploy/client -c plexus-proxy --tail=50 || true
     kubectl -n plexus-egress logs deploy/plexus-egress --tail=50 || true
+    kubectl -n plexus-system logs ds/plexus-node --tail=50 || true
+    kubectl get pods -A -o wide || true
     exit 1
 fi

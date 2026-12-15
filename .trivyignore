@@ -5,3 +5,10 @@
 # set the mesh CA as its caBundle, as istiod does. Trivy ignores resourceNames.
 # No other manifest grants webhook access. Approved by the owner on 2026-12-14.
 KSV-0114 exp:2027-06-30
+
+# KSV-0009: deploy/plexus-node.yaml runs the ambient node proxy on the host
+# network: its nftables capture, policy route and transparent sockets work in
+# the node's network namespace, as a CNI agent's do. Trivy cannot scope this
+# entry to one file, so any other manifest must stay off the host network by
+# review. Added with ambient-capture, pending the owner's approval.
+KSV-0009 exp:2027-06-30

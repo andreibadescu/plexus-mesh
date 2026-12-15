@@ -47,6 +47,19 @@ enum Command {
         #[arg(long)]
         connect: Option<std::net::SocketAddr>,
     },
+    /// Send one GET to URL and print the status and the address the server
+    /// saw the request come from (`x-echo-peer`).
+    Peer {
+        url: String,
+        #[arg(long)]
+        connect: Option<std::net::SocketAddr>,
+        /// Send from this local address.
+        #[arg(long)]
+        bind: Option<std::net::IpAddr>,
+        /// Seconds to wait for the answer.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
     /// Generate a signing key, then print its JSON Web Key Set and a token, one per line.
     MintJwt {
         #[arg(long)]
@@ -122,6 +135,29 @@ async fn main() -> Result<()> {
             let reply = plexus_echo::get(addr, &authority, &path, &[]).await?;
             println!("{}", reply.status);
             print!("{}", reply.body);
+            Ok(())
+        }
+        Command::Peer {
+            url,
+            connect,
+            bind,
+            timeout,
+        } => {
+            let (authority, path, addr) = plexus_echo::target(&url, connect).await?;
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(timeout), async {
+                match bind {
+                    Some(bind) => plexus_echo::get_bound(bind, addr, &authority, &path).await,
+                    None => plexus_echo::get(addr, &authority, &path, &[]).await,
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("no answer within {timeout} s"))??;
+            let peer = reply
+                .headers
+                .get("x-echo-peer")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-");
+            println!("{} {peer}", reply.status);
             Ok(())
         }
         Command::MintJwt {

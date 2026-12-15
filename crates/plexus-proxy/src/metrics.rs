@@ -86,6 +86,7 @@ pub struct Metrics {
     pub external_connections: Family<ExternalLabels, Counter>,
     pub outbound_blocked: Family<ListenerLabels, Counter>,
     pub node_unknown: Family<ListenerLabels, Counter>,
+    pub node_retired: Family<ListenerLabels, Counter>,
     pub config_version: Family<VersionLabels, Gauge>,
     pub config_nacks: Counter,
     pub cert_expiry: Gauge,
@@ -112,6 +113,7 @@ impl Default for Metrics {
         let external_connections = Family::<ExternalLabels, Counter>::default();
         let outbound_blocked = Family::<ListenerLabels, Counter>::default();
         let node_unknown = Family::<ListenerLabels, Counter>::default();
+        let node_retired = Family::<ListenerLabels, Counter>::default();
         let config_version = Family::<VersionLabels, Gauge>::default();
         let config_nacks = Counter::default();
         let cert_expiry = Gauge::default();
@@ -186,6 +188,11 @@ impl Default for Metrics {
             node_unknown.clone(),
         );
         registry.register(
+            "plexus_node_retired_connections",
+            "Node proxy connections closed because a workload they carry left the node",
+            node_retired.clone(),
+        );
+        registry.register(
             "plexus_config_version_info",
             "Applied config version",
             config_version.clone(),
@@ -216,6 +223,7 @@ impl Default for Metrics {
             external_connections,
             outbound_blocked,
             node_unknown,
+            node_retired,
             config_version,
             config_nacks,
             cert_expiry,

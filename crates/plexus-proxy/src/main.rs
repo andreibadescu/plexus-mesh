@@ -22,6 +22,50 @@ enum Command {
     Run(Box<RunArgs>),
     /// Install iptables capture rules in the current network namespace.
     InitIptables(IptablesArgs),
+    /// Run the node proxy of ambient mode on this node (host network, root
+    /// with CAP_NET_ADMIN): capture the node's ambient pods and carry their
+    /// connections.
+    Node(Box<NodeArgs>),
+    /// Wait until this pod's node proxy serves it (init container of ambient
+    /// pods).
+    AmbientWait(WaitArgs),
+}
+
+#[derive(Parser)]
+struct NodeArgs {
+    /// Control plane URL, for example https://plexus-control.plexus-system.svc:15010.
+    #[arg(long, env = "PLEXUS_CONTROL_PLANE")]
+    control_plane: String,
+    /// DNS name in the control plane's certificate.
+    #[arg(long, env = "PLEXUS_CONTROL_PLANE_NAME")]
+    control_plane_name: String,
+    /// Mesh root certificate (PEM file), from the plexus-ca-root ConfigMap.
+    #[arg(long, env = "PLEXUS_CA_ROOT_FILE")]
+    ca_root_file: PathBuf,
+    /// File holding the node proxy's token (re-read on every call).
+    #[arg(long, env = "PLEXUS_TOKEN_FILE")]
+    token_file: PathBuf,
+    /// This node's name.
+    #[arg(long, env = "NODE_NAME")]
+    node_name: String,
+    #[arg(long, env = "PLEXUS_TRUST_DOMAIN", default_value = "cluster.local")]
+    trust_domain: String,
+    #[arg(long, env = "PLEXUS_ADMIN_ADDR", default_value = "127.0.0.1:15000")]
+    admin_addr: SocketAddr,
+    /// Requested certificate lifetime in seconds.
+    #[arg(long, env = "PLEXUS_CERT_TTL", default_value_t = 86_400)]
+    cert_ttl: u64,
+    #[arg(long, default_value_t = 15001)]
+    outbound_port: u16,
+    #[arg(long, default_value_t = 15006)]
+    inbound_port: u16,
+}
+
+#[derive(Parser)]
+struct WaitArgs {
+    /// Seconds between attempts.
+    #[arg(long, default_value_t = 1)]
+    interval: u64,
 }
 
 #[derive(Parser)]
@@ -180,6 +224,78 @@ async fn run(a: RunArgs) -> Result<()> {
     .await
 }
 
+async fn node(a: NodeArgs) -> Result<()> {
+    use plexus_proxy::capture::NodeCapture;
+    use plexus_proxy::node::{Direction, NodeListener, NodeOptions};
+    let ca_root_pem = std::fs::read_to_string(&a.ca_root_file)
+        .with_context(|| format!("read {}", a.ca_root_file.display()))?;
+    let capture = NodeCapture {
+        outbound_port: a.outbound_port,
+        inbound_port: a.inbound_port,
+    };
+    capture.install_route().context("install the local route")?;
+    let any = |port| SocketAddr::from(([0, 0, 0, 0], port));
+    plexus_proxy::node::run(
+        NodeOptions {
+            node_name: a.node_name,
+            control_plane: a.control_plane,
+            control_plane_name: a.control_plane_name,
+            ca_root_pem,
+            token: TokenSource::File(a.token_file),
+            trust_domain: a.trust_domain,
+            admin_addr: a.admin_addr,
+            cert_ttl: Duration::from_secs(a.cert_ttl),
+            listeners: vec![
+                NodeListener {
+                    name: "outbound".into(),
+                    addr: any(a.outbound_port),
+                    direction: Direction::Outbound,
+                    original_dst: None,
+                },
+                NodeListener {
+                    name: "inbound".into(),
+                    addr: any(a.inbound_port),
+                    direction: Direction::Inbound,
+                    original_dst: None,
+                },
+            ],
+            transparent: true,
+            capture: Some(std::sync::Arc::new(capture)),
+        },
+        shutdown_signal(),
+    )
+    .await
+}
+
+/// Connect to the wait probe until the node proxy answers that it serves this
+/// pod.
+async fn ambient_wait(a: WaitArgs) -> Result<()> {
+    use plexus_proxy::node::{WAIT_PROBE, WAIT_REPLY};
+    use tokio::io::AsyncReadExt;
+    let interval = Duration::from_secs(a.interval.max(1));
+    let mut attempts: u64 = 0;
+    loop {
+        let answer = tokio::time::timeout(interval, async {
+            let mut s = tokio::net::TcpStream::connect(WAIT_PROBE).await.ok()?;
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.ok()?;
+            Some(buf)
+        })
+        .await
+        .ok()
+        .flatten();
+        if answer.as_deref() == Some(WAIT_REPLY) {
+            tracing::info!(attempts, "the node proxy serves this pod");
+            return Ok(());
+        }
+        attempts += 1;
+        if attempts % 10 == 1 {
+            tracing::info!(attempts, "waiting for the node proxy to serve this pod");
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -190,6 +306,8 @@ fn main() -> Result<()> {
     plexus_identity::install_default_provider();
     match Cli::parse().command {
         Command::Run(a) => tokio::runtime::Runtime::new()?.block_on(run(*a)),
+        Command::Node(a) => tokio::runtime::Runtime::new()?.block_on(node(*a)),
+        Command::AmbientWait(a) => tokio::runtime::Runtime::new()?.block_on(ambient_wait(a)),
         Command::InitIptables(a) => {
             let opts = CaptureOpts {
                 proxy_uid: a.proxy_uid,

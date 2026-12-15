@@ -1,0 +1,137 @@
+# Ambient workloads for the kind check: the namespace label makes the webhook
+# add the wait container and the ambient label. amb-client and amb-local run
+# on the control-plane node, amb-remote on the worker; amb-local admits only
+# amb-client. spoofer, outside the mesh, shares amb-client's node.
+apiVersion: v1
+kind: Namespace
+metadata: { name: ambient, labels: { plexus-dataplane: ambient } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: amb-client, namespace: ambient, labels: { app: amb-client } }
+spec:
+  nodeName: plexus-control-plane
+  serviceAccountName: amb-client
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: plexus-echo:dev
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      args: [serve, --addr, "0.0.0.0:8080", --name, amb-client]
+      ports: [{ name: http, containerPort: 8080 }]
+      readinessProbe: { httpGet: { path: /, port: http }, periodSeconds: 2 }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: amb-client, namespace: ambient }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: amb-client, namespace: ambient }
+spec:
+  selector: { app: amb-client }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: amb-local, namespace: ambient, labels: { app: amb-local } }
+spec:
+  nodeName: plexus-control-plane
+  serviceAccountName: amb-local
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: plexus-echo:dev
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      args: [serve, --addr, "0.0.0.0:8080", --name, amb-local]
+      ports: [{ name: http, containerPort: 8080 }]
+      readinessProbe: { httpGet: { path: /, port: http }, periodSeconds: 2 }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: amb-local, namespace: ambient }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: amb-local, namespace: ambient }
+spec:
+  selector: { app: amb-local }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: amb-remote, namespace: ambient, labels: { app: amb-remote } }
+spec:
+  nodeName: plexus-worker
+  serviceAccountName: amb-remote
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: plexus-echo:dev
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      args: [serve, --addr, "0.0.0.0:8080", --name, amb-remote]
+      ports: [{ name: http, containerPort: 8080 }]
+      readinessProbe: { httpGet: { path: /, port: http }, periodSeconds: 2 }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: amb-remote, namespace: ambient }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: amb-remote, namespace: ambient }
+spec:
+  selector: { app: amb-remote }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: amb-local-callers, namespace: ambient }
+spec:
+  selector: { matchLabels: { app: amb-local } }
+  rules:
+    - from: [{ principals: ["spiffe://cluster.local/ns/ambient/sa/amb-client"] }]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: spoofer, namespace: outside, labels: { app: spoofer } }
+spec:
+  nodeName: plexus-control-plane
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: plexus-echo:dev
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      args: [serve, --addr, "0.0.0.0:8080", --name, spoofer]

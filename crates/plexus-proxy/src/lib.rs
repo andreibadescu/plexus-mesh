@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod authz;
+pub mod capture;
 pub mod cluster;
 pub mod config;
 pub mod control;

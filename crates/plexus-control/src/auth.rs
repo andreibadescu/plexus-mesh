@@ -125,19 +125,98 @@ impl Authenticator for TokenReviewer {
         {
             return Err(Status::unauthenticated("token rejected"));
         }
-        let username = status.user.and_then(|u| u.username).unwrap_or_default();
-        match username
-            .strip_prefix("system:serviceaccount:")
-            .and_then(|r| r.split_once(':'))
-        {
-            Some((ns, sa)) if !ns.is_empty() && !sa.is_empty() => Ok(Workload {
-                namespace: ns.to_owned(),
-                service_account: sa.to_owned(),
-                node: None,
+        reviewed_workload(status.user.unwrap_or_default())
+    }
+}
+
+/// User extra key under which TokenReview returns the node of the pod a token
+/// is bound to (Kubernetes 1.32, on by default since 1.30).
+pub const NODE_NAME_EXTRA: &str = "authentication.kubernetes.io/node-name";
+
+/// The workload of an authenticated TokenReview user: its service account, and
+/// its node when the user extra holds exactly one non-empty node name.
+pub fn reviewed_workload(
+    user: k8s_openapi::api::authentication::v1::UserInfo,
+) -> Result<Workload, Status> {
+    let username = user.username.unwrap_or_default();
+    let Some((ns, sa)) = username
+        .strip_prefix("system:serviceaccount:")
+        .and_then(|r| r.split_once(':'))
+        .filter(|(ns, sa)| !ns.is_empty() && !sa.is_empty())
+    else {
+        return Err(Status::permission_denied(
+            "token does not belong to a service account",
+        ));
+    };
+    let node = match user
+        .extra
+        .as_ref()
+        .and_then(|e| e.get(NODE_NAME_EXTRA))
+        .map(Vec::as_slice)
+    {
+        Some([node]) if !node.is_empty() => Some(node.clone()),
+        _ => None,
+    };
+    Ok(Workload {
+        namespace: ns.to_owned(),
+        service_account: sa.to_owned(),
+        node,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::api::authentication::v1::UserInfo;
+
+    fn user(name: &str, nodes: Option<Vec<&str>>) -> UserInfo {
+        UserInfo {
+            username: Some(name.into()),
+            extra: nodes.map(|n| {
+                [
+                    (
+                        NODE_NAME_EXTRA.to_owned(),
+                        n.into_iter().map(str::to_owned).collect(),
+                    ),
+                    (
+                        "authentication.kubernetes.io/pod-name".to_owned(),
+                        vec!["plexus-node-x".to_owned()],
+                    ),
+                ]
+                .into()
             }),
-            _ => Err(Status::permission_denied(
-                "token does not belong to a service account",
-            )),
+            ..Default::default()
         }
+    }
+
+    /// Scenario: TokenReview's node claim binds a node proxy
+    #[test]
+    fn tokenreview_node_claim_binds_a_node_proxy() {
+        let w = reviewed_workload(user(
+            "system:serviceaccount:plexus-system:plexus-node",
+            Some(vec!["worker-1"]),
+        ))
+        .unwrap();
+        assert_eq!(
+            w,
+            Workload {
+                namespace: "plexus-system".into(),
+                service_account: "plexus-node".into(),
+                node: Some("worker-1".into()),
+            }
+        );
+    }
+
+    /// Scenario: A token without a node claim cannot act for ambient pods
+    #[test]
+    fn a_token_without_a_node_claim_cannot_act_for_ambient_pods() {
+        let sa = "system:serviceaccount:plexus-system:plexus-node";
+        for nodes in [None, Some(vec![]), Some(vec![""]), Some(vec!["a", "b"])] {
+            let w = reviewed_workload(user(sa, nodes.clone())).unwrap();
+            assert_eq!(w.node, None, "{nodes:?}");
+            assert_eq!(w.service_account, "plexus-node");
+        }
+        assert!(reviewed_workload(user("system:node:worker-1", Some(vec!["worker-1"]))).is_err());
+        assert!(reviewed_workload(user("system:serviceaccount::x", None)).is_err());
     }
 }

@@ -5,7 +5,8 @@
 //! the first request carrying that key, then 200) and `x-echo-expect-host: <host>`
 //! (400 unless the Host header is exactly that). Replies carry the request
 //! path and query in `x-echo-path`, and the request's `x-forwarded-for` and
-//! `x-forwarded-proto` in `x-echo-forwarded-for` and `x-echo-forwarded-proto`.
+//! `x-forwarded-proto` in `x-echo-forwarded-for` and `x-echo-forwarded-proto`,
+//! and the client's address in `x-echo-peer`.
 
 pub mod jwt;
 
@@ -56,6 +57,7 @@ async fn respond(
     behaviour: Behaviour,
     stats: &Stats,
     req: Request<Incoming>,
+    peer: &str,
 ) -> Response<Full<Bytes>> {
     stats.requests.fetch_add(1, Ordering::Relaxed);
     let now = stats.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
@@ -109,6 +111,9 @@ async fn respond(
     if let Ok(v) = version.parse() {
         h.insert("x-echo-protocol", v);
     }
+    if let Ok(v) = peer.parse() {
+        h.insert("x-echo-peer", v);
+    }
     if let Ok(v) = path.parse() {
         h.insert("x-echo-path", v);
     }
@@ -154,19 +159,20 @@ fn spawn_server(
     let name: Arc<str> = name.into();
     tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, peer)) = listener.accept().await else {
                 continue;
             };
             let (name, stats, tls) = (name.clone(), stats.clone(), tls.clone());
+            let peer: Arc<str> = peer.ip().to_string().into();
             tokio::spawn(async move {
                 match tls {
-                    None => serve_io(stream, name, stats, behaviour).await,
+                    None => serve_io(stream, name, stats, behaviour, peer).await,
                     Some(acceptor) => {
                         let accept = acceptor.accept(stream);
                         if let Ok(Ok(io)) =
                             tokio::time::timeout(Duration::from_secs(10), accept).await
                         {
-                            serve_io(io, name, stats, behaviour).await;
+                            serve_io(io, name, stats, behaviour, peer).await;
                         }
                     }
                 }
@@ -176,13 +182,18 @@ fn spawn_server(
     echo
 }
 
-async fn serve_io<IO>(io: IO, name: Arc<str>, stats: Arc<Stats>, behaviour: Behaviour)
-where
+async fn serve_io<IO>(
+    io: IO,
+    name: Arc<str>,
+    stats: Arc<Stats>,
+    behaviour: Behaviour,
+    peer: Arc<str>,
+) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let svc = service_fn(move |req| {
-        let (name, stats) = (name.clone(), stats.clone());
-        async move { Ok::<_, Infallible>(respond(&name, behaviour, &stats, req).await) }
+        let (name, stats, peer) = (name.clone(), stats.clone(), peer.clone());
+        async move { Ok::<_, Infallible>(respond(&name, behaviour, &stats, req, &peer).await) }
     });
     let _ = auto::Builder::new(TokioExecutor::new())
         .serve_connection(TokioIo::new(io), svc)
@@ -252,6 +263,28 @@ pub struct Reply {
     pub status: u16,
     pub headers: http::HeaderMap,
     pub body: String,
+}
+
+/// One HTTP/1.1 GET to `addr` from the local address `bind`.
+pub async fn get_bound(
+    bind: std::net::IpAddr,
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+) -> Result<Reply> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket
+        .bind(SocketAddr::new(bind, 0))
+        .with_context(|| format!("bind {bind}"))?;
+    let stream = socket
+        .connect(addr)
+        .await
+        .with_context(|| format!("connect {addr} from {bind}"))?;
+    send(stream, http::Method::GET, host, path, &[]).await
 }
 
 /// One HTTP/1.1 GET to `addr` with the given Host and headers.

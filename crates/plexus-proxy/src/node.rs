@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -24,7 +24,7 @@ use plexus_api::v1::{self as pb, DiscoveryRequest, Node, ProxyRole};
 use plexus_identity::{CertStore, peer_identity};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::StartHandshake;
 use tokio_stream::wrappers::ReceiverStream;
@@ -39,6 +39,14 @@ use crate::inbound::{Sniffed, count, relay, sniff};
 use crate::metrics::{ListenerLabels, Metrics};
 use crate::{PodRef, ProxyState, StateOptions};
 
+/// Where an ambient pod's wait container connects. The address is never
+/// local, so the connection goes through the node's routing; once the pod is
+/// captured, the node proxy answers [`WAIT_REPLY`] when it serves the pod.
+pub const WAIT_PROBE: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 7, 127)), 15008);
+/// The node proxy's answer to the wait probe of a serving workload.
+pub const WAIT_REPLY: &[u8] = b"serving\n";
+
 /// Which side of a workload a listener's connections are on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -49,16 +57,24 @@ pub enum Direction {
 }
 
 /// A listener of the node proxy. Every connection it accepts is treated as
-/// captured on its way to `original_dst`, from the connection's source.
+/// captured on its way to `original_dst`, from the connection's source; without
+/// `original_dst`, on its way to its local address (a transparent listener
+/// that capture rules deliver connections to).
 #[derive(Debug, Clone)]
 pub struct NodeListener {
     pub name: String,
     pub addr: SocketAddr,
     pub direction: Direction,
-    pub original_dst: SocketAddr,
+    pub original_dst: Option<SocketAddr>,
 }
 
-#[derive(Debug, Clone)]
+/// Installs the node's capture for the addresses of its ambient workloads.
+pub trait Capture: Send + Sync {
+    /// Capture exactly `addresses`, replacing what was captured before.
+    fn apply(&self, addresses: &[IpAddr]) -> Result<()>;
+}
+
+#[derive(Clone)]
 pub struct NodeOptions {
     /// The node's name, for logs and the proxy id; the control plane takes the
     /// node from the token.
@@ -75,6 +91,23 @@ pub struct NodeOptions {
     pub admin_addr: SocketAddr,
     pub cert_ttl: Duration,
     pub listeners: Vec<NodeListener>,
+    /// Listen and connect with transparent sockets, so that connections keep
+    /// pod addresses that are not the node's own.
+    pub transparent: bool,
+    /// Applied with the addresses of each workload list, before it is served.
+    pub capture: Option<Arc<dyn Capture>>,
+}
+
+impl std::fmt::Debug for NodeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeOptions")
+            .field("node_name", &self.node_name)
+            .field("control_plane", &self.control_plane)
+            .field("listeners", &self.listeners)
+            .field("transparent", &self.transparent)
+            .field("capture", &self.capture.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Aborts a task when dropped.
@@ -91,6 +124,8 @@ struct Workload {
     pod: PodRef,
     service_account: String,
     state: Arc<ProxyState>,
+    /// Set when the workload leaves the node: its connections close.
+    retired: watch::Sender<bool>,
     _task: AbortOnDrop,
 }
 
@@ -102,6 +137,19 @@ impl Workload {
 
     fn identity(&self) -> Option<String> {
         self.state.certs.cert().map(|c| c.identity.to_string())
+    }
+
+    fn retire(&self) {
+        self.retired.send_replace(true);
+    }
+}
+
+/// Resolves once the workload behind `rx` has left the node.
+async fn retired(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -142,7 +190,7 @@ impl NodeProxy {
             certs,
             StateOptions {
                 metrics: Some(self.metrics.clone()),
-                source: Source::from_ip(address),
+                source: Source::bound(address, self.opts.transparent),
                 pod: Some(pod.clone()),
                 ..Default::default()
             },
@@ -176,13 +224,13 @@ impl NodeProxy {
             pod,
             service_account,
             state,
+            retired: watch::channel(false).0,
             _task: AbortOnDrop(task),
         })
     }
 
-    /// Make the served workloads those of `list`: keep unchanged ones, start
-    /// new ones and stop the rest.
-    fn reconcile(&self, list: &[pb::AmbientWorkload]) -> Result<()> {
+    /// The workloads of `list`: unchanged ones kept, new ones started.
+    fn prepare(&self, list: &[pb::AmbientWorkload]) -> Result<HashMap<IpAddr, Arc<Workload>>> {
         let current = self.workloads.load_full();
         let mut next = HashMap::new();
         for w in list {
@@ -205,12 +253,35 @@ impl NodeProxy {
                 return Err(anyhow!("two workloads have the address {address}"));
             }
         }
+        Ok(next)
+    }
+
+    /// Serve `next`, and retire the workloads that are not in it, which
+    /// closes their connections.
+    fn commit(&self, next: HashMap<IpAddr, Arc<Workload>>) {
+        let current = self.workloads.swap(Arc::new(next));
+        let next = self.workloads.load();
         for (address, w) in current.iter() {
             if next.get(address).is_none_or(|n| !Arc::ptr_eq(n, w)) {
+                w.retire();
                 tracing::info!(pod = %format!("{}/{}", w.pod.namespace, w.pod.name), %address, "ambient workload removed");
             }
         }
-        self.workloads.store(Arc::new(next));
+    }
+
+    /// Make the served workloads those of `list`: capture their addresses,
+    /// keep unchanged workloads, start new ones and retire the rest.
+    async fn reconcile(&self, list: &[pb::AmbientWorkload]) -> Result<()> {
+        let next = self.prepare(list)?;
+        if let Some(capture) = self.opts.capture.clone() {
+            let mut addresses: Vec<IpAddr> = next.keys().copied().collect();
+            addresses.sort_unstable();
+            tokio::task::spawn_blocking(move || capture.apply(&addresses))
+                .await
+                .context("capture task")?
+                .context("install capture")?;
+        }
+        self.commit(next);
         Ok(())
     }
 
@@ -232,9 +303,56 @@ impl NodeProxy {
         tracing::debug!(listener, %src, %dst, reason, "connection closed");
     }
 
-    /// A connection from a workload: to another workload of the node in
-    /// process, anything else as the workload's captured outbound traffic.
-    async fn outbound(&self, listener: &str, src: SocketAddr, dst: SocketAddr, stream: TcpStream) {
+    /// Run `conn` until it ends or one of the workloads it carries leaves the
+    /// node.
+    async fn until_retired(
+        &self,
+        listener: &str,
+        workloads: (&Workload, Option<&Workload>),
+        conn: impl Future<Output = ()>,
+    ) {
+        let first = retired(workloads.0.retired.subscribe());
+        let second = workloads.1.map(|w| retired(w.retired.subscribe()));
+        let second = async move {
+            match second {
+                Some(s) => s.await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = conn => {}
+            () = first => self.count_retired(listener),
+            () = second => self.count_retired(listener),
+        }
+    }
+
+    fn count_retired(&self, listener: &str) {
+        self.metrics
+            .node_retired
+            .get_or_create(&ListenerLabels {
+                listener: listener.to_owned(),
+            })
+            .inc();
+        tracing::debug!(listener, "connection closed: its workload left the node");
+    }
+
+    /// A connection from a workload: the wait probe, to another workload of
+    /// the node in process, anything else as the workload's captured outbound
+    /// traffic.
+    async fn outbound(
+        &self,
+        listener: &str,
+        src: SocketAddr,
+        dst: SocketAddr,
+        mut stream: TcpStream,
+    ) {
+        if dst == WAIT_PROBE {
+            if self.serving(src.ip()).is_some() {
+                let _ = stream.write_all(WAIT_REPLY).await;
+                let _ = stream.shutdown().await;
+            }
+            return;
+        }
         let Some(from) = self.serving(src.ip()) else {
             return self.closed(listener, "source is not a serving workload", src, dst);
         };
@@ -242,9 +360,19 @@ impl NodeProxy {
             let (Some(to), Some(peer)) = (self.serving(dst.ip()), from.identity()) else {
                 return self.closed(listener, "destination is not serving", src, dst);
             };
-            return deliver(&to.state, listener, src, dst, stream, Some(peer)).await;
+            let conn = deliver(
+                &to.state,
+                listener,
+                src,
+                dst,
+                stream,
+                Some(peer),
+                self.opts.transparent,
+            );
+            return self.until_retired(listener, (&from, Some(&to)), conn).await;
         }
-        crate::listener::route_captured(from.state.clone(), listener, dst, stream).await;
+        let conn = crate::listener::route_captured(from.state.clone(), listener, dst, stream);
+        self.until_retired(listener, (&from, None), conn).await;
     }
 
     /// A connection to a workload of the node.
@@ -252,7 +380,16 @@ impl NodeProxy {
         let Some(to) = self.serving(dst.ip()) else {
             return self.closed(listener, "destination is not a serving workload", src, dst);
         };
-        deliver(&to.state, listener, src, dst, stream, None).await;
+        let conn = deliver(
+            &to.state,
+            listener,
+            src,
+            dst,
+            stream,
+            None,
+            self.opts.transparent,
+        );
+        self.until_retired(listener, (&to, None), conn).await;
     }
 
     /// Follow the node's workload list, reconnecting with backoff.
@@ -312,7 +449,7 @@ impl NodeProxy {
             };
             received = true;
             let result = match &resp.config {
-                Some(cfg) => self.reconcile(&cfg.ambient_workloads),
+                Some(cfg) => self.reconcile(&cfg.ambient_workloads).await,
                 None => Err(anyhow!("node streams take complete configs")),
             };
             let reply = match result {
@@ -379,6 +516,7 @@ async fn deliver(
     dst: SocketAddr,
     mut stream: TcpStream,
     local_peer: Option<String>,
+    transparent: bool,
 ) {
     let port = dst.port();
     // Subscribe before reading the config, so that any later change re-checks.
@@ -403,7 +541,7 @@ async fn deliver(
             true
         }
     };
-    let connect = || crate::dial::connect(Source::from_ip(src.ip()), dst);
+    let connect = || crate::dial::connect(Source::bound(src.ip(), transparent), dst);
     if let Some(peer) = local_peer {
         count(state, listener, "local", &peer);
         if denied(Some(&peer)) {
@@ -551,7 +689,9 @@ fn spawn_listener(node: Arc<NodeProxy>, cfg: NodeListener, socket: TcpListener) 
             let _ = stream.set_nodelay(true);
             let (node, cfg) = (node.clone(), cfg.clone());
             tokio::spawn(async move {
-                let dst = cfg.original_dst;
+                let Some(dst) = cfg.original_dst.or_else(|| stream.local_addr().ok()) else {
+                    return;
+                };
                 match cfg.direction {
                     Direction::Outbound => node.outbound(&cfg.name, src, dst, stream).await,
                     Direction::Inbound => node.inbound(&cfg.name, src, dst, stream).await,
@@ -567,8 +707,7 @@ pub async fn run(opts: NodeOptions, shutdown: impl Future<Output = ()>) -> Resul
     let admin = crate::admin::bind(node.opts.admin_addr).await?;
     let mut tasks = vec![AbortOnDrop(tokio::spawn(serve_admin(node.clone(), admin)))];
     for l in node.opts.listeners.clone() {
-        let socket = TcpListener::bind(l.addr)
-            .await
+        let socket = crate::dial::listen(l.addr, node.opts.transparent)
             .with_context(|| format!("listener {}: bind {}", l.name, l.addr))?;
         tasks.push(spawn_listener(node.clone(), l, socket));
     }

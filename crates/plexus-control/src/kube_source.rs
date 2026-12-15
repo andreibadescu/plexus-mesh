@@ -79,6 +79,28 @@ pub fn is_ready(pod: &Pod) -> bool {
             .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
 }
 
+/// The label that makes a pod ambient, set by the ambient webhook.
+pub const DATAPLANE_LABEL: &str = "plexus.dev/dataplane";
+pub const AMBIENT: &str = "ambient";
+
+/// A pod whose traffic its node proxy carries: labelled ambient, without a
+/// sidecar, not on the host network, with an address and not finished.
+/// Readiness does not matter: a pod that is starting or shutting down still
+/// needs its traffic carried, and leaving the list would remove its capture.
+pub fn is_ambient(pod: &Pod) -> bool {
+    let status = pod.status.as_ref();
+    pod.labels().get(DATAPLANE_LABEL).map(String::as_str) == Some(AMBIENT)
+        && !has_sidecar(pod)
+        && !crate::inject::host_network(pod)
+        && status
+            .and_then(|s| s.pod_ip.as_deref())
+            .is_some_and(|ip| !ip.is_empty())
+        && !matches!(
+            status.and_then(|s| s.phase.as_deref()),
+            Some("Succeeded" | "Failed")
+        )
+}
+
 /// A snapshot of the watched Kubernetes objects.
 #[derive(Debug, Default)]
 pub struct Objects {
@@ -188,8 +210,9 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                             .clone()
                             .unwrap_or_else(|| "default".into())
                     }),
-                    // Gateway listeners serve edge traffic, not mesh mTLS.
-                    mesh: pod.is_some_and(|p| has_sidecar(p) && !is_gateway(p)),
+                    // Gateway listeners serve edge traffic, not mesh mTLS;
+                    // ambient pods get it from their node proxy.
+                    mesh: pod.is_some_and(|p| (has_sidecar(p) && !is_gateway(p)) || is_ambient(p)),
                 });
             }
         }
@@ -215,7 +238,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
         proxy_scopes: named(&o.proxy_scopes, |s| s.spec.clone()),
         workloads: pods
             .iter()
-            .filter(|p| has_sidecar(p))
+            .filter(|p| has_sidecar(p) || is_ambient(p))
             .map(|p| Workload {
                 namespace: p.namespace().unwrap_or_default(),
                 name: p.name_any(),
@@ -233,8 +256,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                 gateway: is_gateway(p),
                 ready: is_ready(p),
                 node: p.spec.as_ref().and_then(|s| s.node_name.clone()),
-                // Ambient pods are found in ambient-capture.
-                ambient: false,
+                ambient: is_ambient(p),
             })
             .collect(),
     };
@@ -606,5 +628,133 @@ mod tests {
         assert_eq!(jwt.spec.issuers[0].issuer, "https://issuer.example.com");
         assert_eq!(jwt.spec.issuers[0].audiences, ["echo"]);
         assert_eq!(jwt.spec.issuers[0].jwks, r#"{"keys":[]}"#);
+    }
+
+    /// An ambient-labelled pod on `node` with `status` merged in.
+    fn ambient_pod(name: &str, node: &str, ip: &str, extra: serde_json::Value) -> Arc<Pod> {
+        let mut pod = serde_json::json!({
+            "metadata": { "name": name, "namespace": "shop",
+                          "labels": { "app": name, DATAPLANE_LABEL: AMBIENT } },
+            "spec": { "serviceAccountName": name, "nodeName": node, "containers": [{ "name": "app" }] },
+            "status": { "podIP": ip, "phase": "Running",
+                        "conditions": [{ "type": "Ready", "status": "True" }] }
+        });
+        json_patch::merge(&mut pod, &extra);
+        obj(pod)
+    }
+
+    fn ambient_names(mesh: &Mesh, node: &str) -> Vec<String> {
+        crate::translate::ambient_workloads(mesh, node)
+            .map(|w| w.name.clone())
+            .collect()
+    }
+
+    /// Scenario: Pods of an ambient namespace become ambient workloads
+    #[test]
+    fn pods_of_an_ambient_namespace_become_ambient_workloads() {
+        let objects = Objects {
+            pods: vec![
+                ambient_pod("api-1", "node-a", "10.244.0.5", serde_json::json!({})),
+                ambient_pod("job-1", "node-b", "10.244.1.5", serde_json::json!({})),
+            ],
+            services: vec![obj(serde_json::json!({
+                "metadata": { "name": "api", "namespace": "shop" },
+                "spec": { "clusterIP": "10.96.0.20", "ports": [{ "name": "http", "port": 80 }] }
+            }))],
+            slices: vec![obj(serde_json::json!({
+                "metadata": { "name": "api-x", "namespace": "shop", "labels": { SERVICE_NAME_LABEL: "api" } },
+                "addressType": "IPv4",
+                "ports": [{ "name": "http", "port": 8080 }],
+                "endpoints": [{ "addresses": ["10.244.0.5"], "targetRef": { "kind": "Pod", "name": "api-1" } }]
+            }))],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        assert_eq!(ambient_names(&mesh, "node-a"), ["api-1"]);
+        assert_eq!(ambient_names(&mesh, "node-b"), ["job-1"]);
+        let w = &mesh.workloads[0];
+        assert_eq!(
+            (w.service_account.as_deref(), w.address, w.gateway),
+            (Some("api-1"), Some("10.244.0.5".parse().unwrap()), false)
+        );
+        let ep = &mesh.services[0].endpoints[0];
+        assert!(ep.mesh, "an ambient pod is a meshed endpoint");
+        assert_eq!(ep.service_account.as_deref(), Some("api-1"));
+    }
+
+    /// Scenario: Pods with a sidecar or on the host network are not ambient
+    #[test]
+    fn pods_with_a_sidecar_or_on_the_host_network_are_not_ambient() {
+        let objects = Objects {
+            pods: vec![
+                ambient_pod(
+                    "sidecar-1",
+                    "node-a",
+                    "10.244.0.6",
+                    serde_json::json!({ "spec": { "initContainers": [{ "name": PROXY_CONTAINER }] } }),
+                ),
+                ambient_pod(
+                    "host-1",
+                    "node-a",
+                    "172.18.0.2",
+                    serde_json::json!({ "spec": { "hostNetwork": true } }),
+                ),
+                ambient_pod(
+                    "unlabelled-1",
+                    "node-a",
+                    "10.244.0.7",
+                    serde_json::json!({ "metadata": { "labels": { DATAPLANE_LABEL: "none" } } }),
+                ),
+                ambient_pod(
+                    "pending-1",
+                    "node-a",
+                    "",
+                    serde_json::json!({ "status": { "phase": "Pending" } }),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        assert!(ambient_names(&mesh, "node-a").is_empty());
+        let names: Vec<_> = mesh.workloads.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["sidecar-1"], "only the sidecar pod is a workload");
+    }
+
+    /// Scenario: Ambient pods that are not ready stay listed
+    #[test]
+    fn ambient_pods_that_are_not_ready_stay_listed() {
+        let objects = Objects {
+            pods: vec![
+                ambient_pod(
+                    "starting-1",
+                    "node-a",
+                    "10.244.0.8",
+                    serde_json::json!({ "status": { "phase": "Pending",
+                        "conditions": [{ "type": "Ready", "status": "False" }] } }),
+                ),
+                ambient_pod(
+                    "stopping-1",
+                    "node-a",
+                    "10.244.0.9",
+                    serde_json::json!({ "metadata": { "deletionTimestamp": "2026-12-15T00:00:00Z" } }),
+                ),
+                ambient_pod(
+                    "done-1",
+                    "node-a",
+                    "10.244.0.10",
+                    serde_json::json!({ "status": { "phase": "Succeeded" } }),
+                ),
+                ambient_pod(
+                    "failed-1",
+                    "node-a",
+                    "10.244.0.11",
+                    serde_json::json!({ "status": { "phase": "Failed" } }),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        assert_eq!(ambient_names(&mesh, "node-a"), ["starting-1", "stopping-1"]);
+        assert!(mesh.workloads.iter().all(|w| !w.ready));
     }
 }

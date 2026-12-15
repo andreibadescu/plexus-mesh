@@ -164,7 +164,7 @@ fn annotation<'a>(pod: &'a Pod, name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-fn host_network(pod: &Pod) -> bool {
+pub fn host_network(pod: &Pod) -> bool {
     pod.spec
         .as_ref()
         .and_then(|s| s.host_network)
@@ -366,8 +366,72 @@ pub fn inject(pod: &Pod, cfg: &InjectConfig) -> Option<Pod> {
     Some(out)
 }
 
-/// Handle one AdmissionReview body and produce the response review.
+/// The init container of ambient pods: it waits until the node proxy serves
+/// the pod, so the pod's containers never run uncaptured.
+pub const AMBIENT_WAIT_CONTAINER: &str = "plexus-ambient-wait";
+
+/// Make a pod of an ambient namespace ambient: label it and add the wait
+/// container first. `None` for pods opted out, on the host network, with a
+/// sidecar or already handled.
+pub fn inject_ambient(pod: &Pod, cfg: &InjectConfig) -> Option<Pod> {
+    let waits = pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.init_containers.as_ref())
+        .is_some_and(|c| c.iter().any(|c| c.name == AMBIENT_WAIT_CONTAINER));
+    if annotation(pod, INJECT_ANNOTATION).is_some() || !needs_injection(pod) || waits {
+        return None;
+    }
+    let mut out = pod.clone();
+    out.metadata
+        .labels
+        .get_or_insert_with(Default::default)
+        .insert(
+            crate::kube_source::DATAPLANE_LABEL.into(),
+            crate::kube_source::AMBIENT.into(),
+        );
+    let wait = Container {
+        name: AMBIENT_WAIT_CONTAINER.into(),
+        image: Some(cfg.proxy_image.clone()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        args: Some(vec!["ambient-wait".into()]),
+        security_context: Some(SecurityContext {
+            run_as_user: Some(PROXY_UID),
+            run_as_group: Some(PROXY_UID),
+            run_as_non_root: Some(true),
+            allow_privilege_escalation: Some(false),
+            read_only_root_filesystem: Some(true),
+            capabilities: Some(Capabilities {
+                add: None,
+                drop: Some(vec!["ALL".into()]),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let spec = out.spec.get_or_insert_with(Default::default);
+    let mut inits = vec![wait];
+    inits.extend(spec.init_containers.take().unwrap_or_default());
+    spec.init_containers = Some(inits);
+    Some(out)
+}
+
+/// What a webhook path does to the pods it sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `/inject`: sidecars and gateway proxies.
+    Sidecar,
+    /// `/inject-ambient`: pods of ambient namespaces.
+    Ambient,
+}
+
+/// Handle one AdmissionReview body of the sidecar webhook.
 pub fn review(body: &[u8], cfg: &InjectConfig) -> AdmissionReview<DynamicObject> {
+    review_as(body, cfg, Mode::Sidecar)
+}
+
+/// Handle one AdmissionReview body and produce the response review.
+pub fn review_as(body: &[u8], cfg: &InjectConfig, mode: Mode) -> AdmissionReview<DynamicObject> {
     let req: AdmissionRequest<Pod> = match serde_json::from_slice::<AdmissionReview<Pod>>(body)
         .map_err(|e| e.to_string())
         .and_then(|r| {
@@ -381,15 +445,20 @@ pub fn review(body: &[u8], cfg: &InjectConfig) -> AdmissionReview<DynamicObject>
     let Some(pod) = &req.object else {
         return resp.into_review();
     };
-    let Some(mutated) = inject(pod, cfg) else {
+    let mutated = match mode {
+        Mode::Sidecar => inject(pod, cfg),
+        Mode::Ambient => inject_ambient(pod, cfg),
+    };
+    let Some(mutated) = mutated else {
         return resp.into_review();
     };
     let patch = match (serde_json::to_value(pod), serde_json::to_value(&mutated)) {
         (Ok(before), Ok(after)) => json_patch::diff(&before, &after),
         _ => return resp.into_review(),
     };
-    let what = if annotation(pod, INJECT_ANNOTATION) == Some(crate::kube_source::GATEWAY_INJECTION)
-    {
+    let what = if mode == Mode::Ambient {
+        "ambient pod prepared"
+    } else if annotation(pod, INJECT_ANNOTATION) == Some(crate::kube_source::GATEWAY_INJECTION) {
         "gateway proxy configured"
     } else {
         "sidecar injected"
@@ -424,18 +493,22 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, cfg: A
             let svc = service_fn(move |req: hyper::Request<Incoming>| {
                 let cfg = cfg.clone();
                 async move {
-                    if req.uri().path() != "/inject" {
-                        let mut r =
-                            hyper::Response::new(Full::new(Bytes::from_static(b"not found\n")));
-                        *r.status_mut() = hyper::StatusCode::NOT_FOUND;
-                        return Ok::<_, Infallible>(r);
-                    }
+                    let mode = match req.uri().path() {
+                        "/inject" => Mode::Sidecar,
+                        "/inject-ambient" => Mode::Ambient,
+                        _ => {
+                            let mut r =
+                                hyper::Response::new(Full::new(Bytes::from_static(b"not found\n")));
+                            *r.status_mut() = hyper::StatusCode::NOT_FOUND;
+                            return Ok::<_, Infallible>(r);
+                        }
+                    };
                     let body = http_body_util::Limited::new(req.into_body(), MAX_REVIEW_BYTES)
                         .collect()
                         .await
                         .map(|b| b.to_bytes())
                         .unwrap_or_default();
-                    let review = review(&body, &cfg);
+                    let review = review_as(&body, &cfg, mode);
                     let json = serde_json::to_vec(&review).unwrap_or_default();
                     let mut r = hyper::Response::new(Full::new(Bytes::from(json)));
                     r.headers_mut().insert(
@@ -676,5 +749,74 @@ mod tests {
         let patch: serde_json::Value =
             serde_json::from_slice(resp.patch.as_ref().unwrap()).unwrap();
         assert!(patch.to_string().contains("plexus-proxy"));
+    }
+
+    /// Scenario: Pods of an ambient namespace become ambient workloads
+    #[test]
+    fn ambient_pods_get_the_label_and_the_wait_container() {
+        let mut p = pod(&[]);
+        p.spec.as_mut().unwrap().init_containers = Some(vec![Container {
+            name: "migrate".into(),
+            ..Default::default()
+        }]);
+        let out = inject_ambient(&p, &cfg()).unwrap();
+        assert_eq!(
+            out.metadata.labels.as_ref().unwrap()[crate::kube_source::DATAPLANE_LABEL],
+            crate::kube_source::AMBIENT
+        );
+        let spec = out.spec.as_ref().unwrap();
+        let inits = spec.init_containers.as_ref().unwrap();
+        assert_eq!(
+            inits.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            [AMBIENT_WAIT_CONTAINER, "migrate"]
+        );
+        let wait = &inits[0];
+        assert_eq!(wait.args.as_deref().unwrap(), ["ambient-wait"]);
+        assert_eq!(wait.image.as_deref(), Some("plexus-proxy:dev"));
+        let sc = wait.security_context.as_ref().unwrap();
+        assert_eq!(sc.run_as_non_root, Some(true));
+        assert_eq!(
+            sc.capabilities.as_ref().unwrap().drop.as_deref(),
+            Some(&["ALL".to_string()][..])
+        );
+        assert!(sc.capabilities.as_ref().unwrap().add.is_none());
+        // No sidecar, probes untouched, no token.
+        assert_eq!(spec.containers, p.spec.as_ref().unwrap().containers);
+        assert!(spec.volumes.is_none());
+        assert!(!crate::kube_source::has_sidecar(&out));
+        assert!(inject_ambient(&out, &cfg()).is_none(), "already prepared");
+
+        let review_req = serde_json::json!({
+            "apiVersion": "admission.k8s.io/v1",
+            "kind": "AdmissionReview",
+            "request": {
+                "uid": "1",
+                "kind": {"group": "", "version": "v1", "kind": "Pod"},
+                "resource": {"group": "", "version": "v1", "resource": "pods"},
+                "operation": "CREATE",
+                "namespace": "shop",
+                "userInfo": {},
+                "object": serde_json::to_value(pod(&[])).unwrap(),
+            }
+        });
+        let out = review_as(
+            &serde_json::to_vec(&review_req).unwrap(),
+            &cfg(),
+            Mode::Ambient,
+        );
+        let patch = String::from_utf8(out.response.unwrap().patch.unwrap()).unwrap();
+        assert!(patch.contains(AMBIENT_WAIT_CONTAINER) && !patch.contains("plexus-init"));
+    }
+
+    /// Scenario: Pods with a sidecar or on the host network are not ambient
+    #[test]
+    fn opted_out_host_network_and_sidecar_pods_stay_out_of_ambient() {
+        assert!(inject_ambient(&pod(&[(INJECT_ANNOTATION, "false")]), &cfg()).is_none());
+        assert!(inject_ambient(&pod(&[(INJECT_ANNOTATION, "gateway")]), &cfg()).is_none());
+        let mut host = pod(&[]);
+        host.spec.as_mut().unwrap().host_network = Some(true);
+        assert!(inject_ambient(&host, &cfg()).is_none());
+        let sidecar = inject(&pod(&[]), &cfg()).unwrap();
+        assert!(inject_ambient(&sidecar, &cfg()).is_none());
     }
 }

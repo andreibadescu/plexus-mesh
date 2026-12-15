@@ -248,16 +248,27 @@ impl Discovery for DiscoveryService {
 /// account of the root namespace with a token bound to a node.
 fn node_proxy_node(mesh: &Mesh, workload: &Workload) -> Result<String, Status> {
     match &workload.node {
-        Some(node)
-            if workload.namespace == mesh.settings.root_namespace
-                && workload.service_account == translate::NODE_PROXY_SERVICE_ACCOUNT =>
-        {
-            Ok(node.clone())
-        }
+        Some(node) if node_proxy_account(mesh, workload) => Ok(node.clone()),
         _ => Err(Status::permission_denied(
             "only a node proxy bound to a node may act for ambient workloads",
         )),
     }
+}
+
+/// Whether `workload` is the node proxy service account of the root namespace.
+fn node_proxy_account(mesh: &Mesh, workload: &Workload) -> bool {
+    workload.namespace == mesh.settings.root_namespace
+        && workload.service_account == translate::NODE_PROXY_SERVICE_ACCOUNT
+}
+
+/// A node proxy acts only for its node's ambient pods, never as itself.
+fn refuse_node_proxy_itself(mesh: &Mesh, workload: &Workload) -> Result<(), Status> {
+    if node_proxy_account(mesh, workload) {
+        return Err(Status::permission_denied(
+            "a node proxy gets certificates and configs for its node's ambient pods only",
+        ));
+    }
+    Ok(())
 }
 
 /// The ambient pod `namespace/pod` that the node proxy of `workload` may act for.
@@ -288,6 +299,7 @@ fn bind_node(
     let td = &state.trust_domain;
     match role {
         pb::ProxyRole::Unspecified => {
+            refuse_node_proxy_itself(&state.mesh.borrow(), workload)?;
             // Never trust a proxy's own claim of its service account.
             node.service_account = workload.service_account.clone();
             node.node_name.clear();
@@ -495,6 +507,7 @@ impl Certificates for CertificateService {
         };
         let ttl = requested.clamp(Duration::from_secs(1), state.max_cert_ttl);
         let id = if r.namespace.is_empty() && r.pod_name.is_empty() {
+            refuse_node_proxy_itself(&state.mesh.borrow(), &workload)?;
             SpiffeId::new(
                 &state.trust_domain,
                 &workload.namespace,

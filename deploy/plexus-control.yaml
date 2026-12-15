@@ -71,6 +71,14 @@ rules:
     resources: [secrets]
     resourceNames: [plexus-ca]
     verbs: [get]
+  # The mesh root for node proxies (plexus-ca-root).
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [plexus-ca-root]
+    verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -183,6 +191,28 @@ webhooks:
     namespaceSelector:
       matchLabels:
         plexus-injection: enabled
+    failurePolicy: Fail
+    sideEffects: None
+    admissionReviewVersions: [v1]
+    reinvocationPolicy: Never
+    timeoutSeconds: 10
+  # Pods of ambient namespaces: the ambient label and the wait container.
+  - name: ambient.plexus.dev
+    clientConfig:
+      service:
+        name: plexus-control
+        namespace: plexus-system
+        path: /inject-ambient
+        port: 443
+    rules:
+      - operations: [CREATE]
+        apiGroups: [""]
+        apiVersions: [v1]
+        resources: [pods]
+    namespaceSelector:
+      matchExpressions:
+        - { key: plexus-dataplane, operator: In, values: [ambient] }
+        - { key: plexus-injection, operator: NotIn, values: [enabled] }
     failurePolicy: Fail
     sideEffects: None
     admissionReviewVersions: [v1]

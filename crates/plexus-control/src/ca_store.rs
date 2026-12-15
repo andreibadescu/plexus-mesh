@@ -61,3 +61,49 @@ pub async fn load_or_create(client: Client, namespace: &str, trust_domain: &str)
         Err(e) => Err(e.into()),
     }
 }
+
+/// The ConfigMap that publishes the mesh root to node proxies.
+pub const ROOT_CONFIG_MAP: &str = "plexus-ca-root";
+
+/// Write the mesh root into `namespace/plexus-ca-root` as `root.pem`, creating
+/// the ConfigMap or updating it when it differs.
+pub async fn publish_root(client: Client, namespace: &str, root_pem: &str) -> Result<()> {
+    use k8s_openapi::api::core::v1::ConfigMap;
+    let api: Api<ConfigMap> = Api::namespaced(client, namespace);
+    let data = BTreeMap::from([(CERT_KEY.to_owned(), root_pem.to_owned())]);
+    for attempt in 0..5 {
+        let result = match api.get_opt(ROOT_CONFIG_MAP).await? {
+            Some(cm) if cm.data.as_ref() == Some(&data) => return Ok(()),
+            Some(mut cm) => {
+                cm.data = Some(data.clone());
+                api.replace(ROOT_CONFIG_MAP, &PostParams::default(), &cm)
+                    .await
+                    .map(drop)
+            }
+            None => {
+                let cm = ConfigMap {
+                    metadata: ObjectMeta {
+                        name: Some(ROOT_CONFIG_MAP.into()),
+                        namespace: Some(namespace.into()),
+                        ..Default::default()
+                    },
+                    data: Some(data.clone()),
+                    ..Default::default()
+                };
+                api.create(&PostParams::default(), &cm).await.map(drop)
+            }
+        };
+        match result {
+            Ok(()) => {
+                tracing::info!("published the CA root in configmap {namespace}/{ROOT_CONFIG_MAP}");
+                return Ok(());
+            }
+            Err(kube::Error::Api(e)) if e.code == 409 && attempt < 4 => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e))
+                    .with_context(|| format!("write configmap {namespace}/{ROOT_CONFIG_MAP}"));
+            }
+        }
+    }
+    Ok(())
+}

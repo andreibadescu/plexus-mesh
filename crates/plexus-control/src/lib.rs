@@ -150,6 +150,7 @@ pub async fn run_kubernetes(
         format!("{svc}.{}", opts.cluster_domain),
     ];
     patch_ca_bundle(client.clone(), &opts.webhook_config, ca.root_pem()).await?;
+    ca_store::publish_root(client.clone(), &opts.namespace, ca.root_pem()).await?;
 
     let settings = MeshSettings {
         trust_domain: opts.trust_domain.clone(),

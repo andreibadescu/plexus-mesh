@@ -123,9 +123,9 @@ their node.
 
 #### Scenario: The node proxy answers the wait probe of serving workloads only
 
-- **WHEN** the wait probe connects from a serving workload, from a workload
-  without a certificate yet and from an unknown address
-- **THEN** only the serving workload gets `serving`, and the others are closed
+- **WHEN** the wait probe connects from serving workloads, from a pod of the
+  node that is not ambient and from an unknown address
+- **THEN** only the serving workloads get `serving`, and the others are closed
 
 #### Scenario: Ambient pods wait for their node proxy in kind
 

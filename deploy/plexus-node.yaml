@@ -1,0 +1,104 @@
+# plexus-mesh node proxy (ambient mode), for nodes running the plexus CNI.
+# Apply after deploy/plexus-control.yaml. The node proxy of each node carries
+# the TCP connections of the pods in namespaces labelled
+# plexus-dataplane=ambient. It runs in the host network namespace as root with
+# only NET_ADMIN, which it needs for its nftables table, its policy route and
+# transparent sockets. The table stays when the pod stops, so ambient pods
+# fail closed until a node proxy runs again.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: plexus-node
+  namespace: plexus-system
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: plexus-node
+  namespace: plexus-system
+spec:
+  selector:
+    matchLabels:
+      app: plexus-node
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: plexus-node
+    spec:
+      serviceAccountName: plexus-node
+      automountServiceAccountToken: false
+      # Capture and transparent sockets work in the node's network namespace.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      priorityClassName: system-node-critical
+      nodeSelector:
+        kubernetes.io/os: linux
+      tolerations:
+        - operator: Exists
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: node
+          image: plexus-proxy:dev
+          imagePullPolicy: IfNotPresent
+          args: [node]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: PLEXUS_CONTROL_PLANE
+              value: https://plexus-control.plexus-system.svc:15010
+            - name: PLEXUS_CONTROL_PLANE_NAME
+              value: plexus-control.plexus-system.svc
+            - name: PLEXUS_CA_ROOT_FILE
+              value: /etc/plexus/ca/root.pem
+            - name: PLEXUS_TOKEN_FILE
+              value: /var/run/secrets/plexus/token
+          readinessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /ready
+              port: 15000
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [NET_ADMIN]
+          volumeMounts:
+            - name: ca-root
+              mountPath: /etc/plexus/ca
+              readOnly: true
+            - name: token
+              mountPath: /var/run/secrets/plexus
+              readOnly: true
+      volumes:
+        # Written by plexus-control at start.
+        - name: ca-root
+          configMap:
+            name: plexus-ca-root
+        # Bound to this pod, so TokenReview reports its node.
+        - name: token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: plexus-mesh
+                  expirationSeconds: 3600
+                  path: token
