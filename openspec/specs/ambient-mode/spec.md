@@ -111,7 +111,9 @@ policies, each opened from the client's address.
 The control plane SHALL make the pods of namespaces labelled
 `plexus-dataplane=ambient` ambient workloads of their node, with a wait
 container that holds their containers until their node proxy serves them,
-and SHALL list them on their node until they finish, ready or not.
+and SHALL list them on their node until they finish, ready or not. A pod
+SHALL be ambient only with both the label and the wait container, and only
+with IPv4 addresses.
 
 #### Scenario: Pods of an ambient namespace become ambient workloads
 
@@ -134,6 +136,20 @@ and SHALL list them on their node until they finish, ready or not.
   has finished
 - **THEN** the first stays in its node's workload list and the finished one
   is removed
+
+#### Scenario: A pod labelled ambient without the wait container is not ambient
+
+- **WHEN** a running pod gets the label `plexus.dev/dataplane: ambient` after
+  admission, or was created with it where the ambient webhook did not run
+- **THEN** it has no `plexus-ambient-wait` init container, and the control
+  plane does not list it as an ambient workload
+
+#### Scenario: Ambient pods with an IPv6 address are not served
+
+- **WHEN** a pod with the label and the wait container has an IPv6 address,
+  as its `podIP` or among its `podIPs`
+- **THEN** the control plane does not list it, so its wait container never
+  completes and its containers do not start
 
 ### Requirement: Node proxy authentication in Kubernetes
 
@@ -208,8 +224,9 @@ SHALL replace its capture rules whenever the workload list changes.
 ### Requirement: Source addresses of ambient pods
 
 The node proxy's capture SHALL drop packets with an ambient pod's address as
-source that do not come from that pod's interface, so that no pod can connect
-as another, with or without plexus network policy.
+source that do not come from that pod's interface, before any other capture
+rule, so that no pod can connect as another or reach the node proxy's
+listeners as another, with or without plexus network policy.
 
 #### Scenario: A pod cannot connect with an ambient pod's address
 
@@ -218,6 +235,19 @@ as another, with or without plexus network policy.
   plexus network policy on and then with it off
 - **THEN** both calls fail and the server sees no connection; with policy off
   the capture's source rule counts the dropped packets
+
+#### Scenario: The capture drops spoofed sources first
+
+- **WHEN** the node proxy builds its capture rules
+- **THEN** the spoofed-source rule comes first, and the rule for the node
+  proxy's own sockets matches only sockets bound to a specific address
+
+#### Scenario: Spoofed packets to the node proxy's ports are dropped in kind
+
+- **WHEN** with plexus network policy off, a pod that added an ambient pod's
+  address sends from it to port 15006 of another ambient pod
+- **THEN** the call fails and the capture's source rule counts the dropped
+  packets
 
 ### Requirement: Ambient pods start captured
 
@@ -253,3 +283,34 @@ workload leaves its node's list.
 - **WHEN** an ambient pod has open connections to and from other workloads
   and leaves the mesh
 - **THEN** the node proxy closes them all within seconds
+
+### Requirement: The node proxy's ports
+
+The capture SHALL drop connections from pods and the network to the node
+proxy's listener ports on the node's own addresses, and SHALL leave
+connections between other hosts on those port numbers alone.
+
+#### Scenario: Pods cannot connect to the node proxy's ports in kind
+
+- **WHEN** a pod that is not ambient connects to its node's address on port
+  15001
+- **THEN** the call fails, the capture counts the dropped packets, and the
+  node proxy counts no unknown connection
+
+#### Scenario: Traffic to port 15001 of other pods passes ambient nodes in kind
+
+- **WHEN** a pod that is not ambient calls a pod that is not ambient on port
+  15001, on a node with a node proxy
+- **THEN** the call succeeds
+
+### Requirement: Host network only for the node proxy
+
+Among the repository's Kubernetes manifests, only the node proxy's DaemonSet
+SHALL run on the host network, since the scanner exception for it cannot be
+scoped to one file.
+
+#### Scenario: Only the node proxy manifest uses the host network
+
+- **WHEN** the tests read every YAML file of the repository
+- **THEN** `deploy/plexus-node.yaml` sets `hostNetwork: true` once and no
+  other file sets it
