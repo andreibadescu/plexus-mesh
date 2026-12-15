@@ -13,9 +13,9 @@ use tonic::Streaming;
 
 use crate::common::*;
 
-const ECHO_CLUSTER: &str = "outbound|8080||echo.demo.svc.cluster.local";
+pub(crate) const ECHO_CLUSTER: &str = "outbound|8080||echo.demo.svc.cluster.local";
 
-fn service(name: &str, vip: &str, ports: &[u16]) -> String {
+pub(crate) fn service(name: &str, vip: &str, ports: &[u16]) -> String {
     let eps: String = ports
         .iter()
         .map(|p| format!("      - {{ address: 127.0.0.1, port: {p} }}\n"))
@@ -40,13 +40,13 @@ fn mesh_yaml(echo: &[u16], gone: bool, listen: u16) -> String {
 }
 
 /// A PXDS stream opened by the test as the client proxy's node.
-struct Pxds {
+pub(crate) struct Pxds {
     tx: mpsc::Sender<DiscoveryRequest>,
     rx: Streaming<DiscoveryResponse>,
 }
 
 impl Pxds {
-    async fn connect(mesh: &Mesh, version: &str, accepts_deltas: bool) -> Self {
+    pub(crate) async fn connect(mesh: &Mesh, version: &str, accepts_deltas: bool) -> Self {
         let channel =
             plexus_proxy::control::channel(&mesh.url(), "localhost", &mesh.root_pem).unwrap();
         let (tx, rx) = mpsc::channel(8);
@@ -74,19 +74,19 @@ impl Pxds {
     }
 
     /// The next response, if one arrives within `within`.
-    async fn next(&mut self, within: Duration) -> Option<DiscoveryResponse> {
+    pub(crate) async fn next(&mut self, within: Duration) -> Option<DiscoveryResponse> {
         tokio::time::timeout(within, self.rx.message())
             .await
             .ok()
             .map(|r| r.unwrap().expect("stream open"))
     }
 
-    async fn ack(&self, r: &DiscoveryResponse) {
+    pub(crate) async fn ack(&self, r: &DiscoveryResponse) {
         self.reply(&r.version_info, &r.nonce, "").await;
     }
 
     /// Reject `r` while running `running`.
-    async fn nack(&self, r: &DiscoveryResponse, running: &str) {
+    pub(crate) async fn nack(&self, r: &DiscoveryResponse, running: &str) {
         self.reply(running, &r.nonce, "rejected by the test").await;
     }
 
@@ -103,11 +103,11 @@ impl Pxds {
     }
 }
 
-fn complete(r: &DiscoveryResponse) -> bool {
+pub(crate) fn complete(r: &DiscoveryResponse) -> bool {
     r.config.is_some() && r.delta.is_none()
 }
 
-fn delta_of(r: &DiscoveryResponse) -> &ConfigDelta {
+pub(crate) fn delta_of(r: &DiscoveryResponse) -> &ConfigDelta {
     assert!(
         r.config.is_none(),
         "expected a delta, got a complete config"
@@ -115,7 +115,7 @@ fn delta_of(r: &DiscoveryResponse) -> &ConfigDelta {
     r.delta.as_ref().expect("delta")
 }
 
-fn names<T>(items: &[T], key: fn(&T) -> String) -> Vec<String> {
+pub(crate) fn names<T>(items: &[T], key: fn(&T) -> String) -> Vec<String> {
     items.iter().map(key).collect()
 }
 
@@ -328,4 +328,21 @@ async fn a_reconnecting_proxy_on_the_current_version_gets_deltas() {
     let d = delta_of(&second);
     assert_eq!(d.base_version, first.version_info);
     assert_eq!(names(&d.clusters, delta::cluster_key), vec![ECHO_CLUSTER]);
+}
+
+/// Scenario: A proxy on an old-style version gets a complete config
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_on_an_old_style_version_gets_a_complete_config() {
+    let listen = free_port();
+    let mesh = Mesh::start(&mesh_yaml(&[9001], false, listen)).await;
+    let mut raw = Pxds::connect(&mesh, "0123456789abcdef", true).await;
+    let first = raw.next(Duration::from_secs(5)).await.unwrap();
+    println!(
+        "reported 0123456789abcdef, got version {} ({} characters)",
+        first.version_info,
+        first.version_info.len()
+    );
+    assert!(complete(&first), "a complete config, not a delta");
+    assert_eq!(first.version_info.len(), 32);
+    assert!(first.version_info.bytes().all(|b| b.is_ascii_hexdigit()));
 }

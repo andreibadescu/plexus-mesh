@@ -8,6 +8,7 @@ mod access_policy;
 mod common;
 mod config_deltas;
 mod config_distribution;
+mod config_scopes;
 mod egress;
 mod gateway;
 mod proxy_traffic;

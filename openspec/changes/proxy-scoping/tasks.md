@@ -15,7 +15,7 @@
 
 ## 3. Verification and delivery
 
-- [ ] 3.1 Integration tests for the scoping and version scenarios
+- [x] 3.1 Integration tests for the scoping and version scenarios
 - [ ] 3.2 Kind check: scoping the client shrinks its config and keeps echo
   reachable
 - [ ] 3.3 README; record evidence for every scenario below
