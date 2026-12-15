@@ -1,0 +1,97 @@
+# plexus-mesh ingress gateway. Apply deploy/crds.yaml and deploy/plexus-control.yaml
+# first. The injector configures the plexus-proxy container (annotation
+# plexus.dev/inject: gateway); Gateway objects that select app: plexus-ingress
+# give it listeners. HTTPS listeners read tls.crt and tls.key from
+# /etc/plexus/certs/<credentialName>: this manifest mounts the TLS Secret
+# ingress-cert there, once it exists. Listener ports must be 1024 or above.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: plexus-ingress
+  labels:
+    plexus-injection: enabled
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: plexus-ingress
+  namespace: plexus-ingress
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plexus-ingress
+  namespace: plexus-ingress
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: plexus-ingress
+  template:
+    metadata:
+      labels:
+        app: plexus-ingress
+      annotations:
+        plexus.dev/inject: gateway
+    spec:
+      serviceAccountName: plexus-ingress
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1337
+        runAsGroup: 1337
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: plexus-proxy
+          # Replaced with the control plane's proxy image at injection.
+          image: auto
+          args: [run]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: https
+              containerPort: 8443
+            - name: plexus-health
+              containerPort: 15021
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: 15021
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: ingress-cert
+              mountPath: /etc/plexus/certs/ingress-cert
+              readOnly: true
+      volumes:
+        - name: ingress-cert
+          secret:
+            secretName: ingress-cert
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: plexus-ingress
+  namespace: plexus-ingress
+spec:
+  type: LoadBalancer
+  selector:
+    app: plexus-ingress
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+    - name: https
+      port: 443
+      targetPort: 8443

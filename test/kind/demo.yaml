@@ -99,7 +99,7 @@ spec:
         - { host: echo, subset: v1, weight: 80 }
         - { host: echo, subset: v2, weight: 20 }
 ---
-# Only sa/client may call echo.
+# Only sa/client and the ingress gateway may call echo.
 apiVersion: mesh.plexus.dev/v1alpha1
 kind: AccessPolicy
 metadata: { name: echo-callers, namespace: demo }
@@ -107,6 +107,7 @@ spec:
   selector: { matchLabels: { app: echo } }
   rules:
     - from: [{ principals: ["spiffe://cluster.local/ns/demo/sa/client"] }]
+    - from: [{ principals: ["spiffe://cluster.local/ns/plexus-ingress/sa/plexus-ingress"] }]
 ---
 apiVersion: v1
 kind: ServiceAccount

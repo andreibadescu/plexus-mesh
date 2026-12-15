@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs inside the disposable VM: kind cluster, plexus-mesh, demo workloads, checks.
-# Expects images.tar, crds.yaml, plexus-control.yaml and demo.yaml next to it.
+# Expects images.tar, crds.yaml, plexus-control.yaml, plexus-ingress.yaml and
+# demo.yaml next to it.
 set -eu
 cd "$(dirname "$0")"
 
@@ -73,6 +74,19 @@ done
 kubectl -n demo rollout status deploy/echo-v1 deploy/echo-v2 deploy/client deploy/intruder --timeout=240s
 kubectl -n outside rollout status deploy/outsider --timeout=120s
 kubectl -n demo wait --for=condition=Ready pod/optout --timeout=120s
+
+# Ingress gateway, with a self-signed certificate for shop.example.com in its Secret.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+    -subj /CN=shop.example.com -addext subjectAltName=DNS:shop.example.com \
+    -keyout ingress.key -out ingress.crt 2>/dev/null
+kubectl create namespace plexus-ingress
+kubectl label namespace plexus-ingress plexus-injection=enabled
+kubectl -n plexus-ingress create secret tls ingress-cert --cert ingress.crt --key ingress.key
+kubectl apply -f plexus-ingress.yaml
+kubectl -n plexus-ingress rollout status deploy/plexus-ingress --timeout=180s
+node_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' plexus-control-plane)
+http_port=$(kubectl -n plexus-ingress get svc plexus-ingress -o jsonpath='{.spec.ports[?(@.name=="http")].nodePort}')
+https_port=$(kubectl -n plexus-ingress get svc plexus-ingress -o jsonpath='{.spec.ports[?(@.name=="https")].nodePort}')
 kubectl get pods -A -o wide
 
 passed=0
@@ -195,6 +209,130 @@ passthrough() {
     [ "${out}" = "3 200 outside" ]
 }
 
+# From the VM, outside the cluster, through the gateway's node ports: prints the
+# status code and the start of the body. Extra arguments go to curl.
+edge() {
+    url=$1
+    shift
+    rm -f edge-body.txt
+    code=$(curl -sS --max-time 5 -o edge-body.txt -w '%{http_code}' --cacert ingress.crt \
+        --resolve "shop.example.com:${https_port}:${node_ip}" "$@" "${url}" 2>/dev/null) || code=000
+    body=$(head -c 40 edge-body.txt 2>/dev/null | tr -d '\n')
+    printf '%s %s\n' "${code}" "${body}"
+}
+
+edge_http() {
+    path=$1
+    shift
+    edge "http://${node_ip}:${http_port}${path}" -H 'Host: shop.example.com' "$@"
+}
+
+edge_https() {
+    path=$1
+    shift
+    edge "https://shop.example.com:${https_port}${path}" "$@"
+}
+
+# Run a command N times and count its distinct outputs: "<count> <output>".
+repeat() {
+    n=$1
+    shift
+    i=0
+    while [ "${i}" -lt "${n}" ]; do
+        "$@"
+        i=$((i + 1))
+    done | sort | uniq -c | awk '{ $1 = $1; print }'
+}
+
+gateway_peer_count() {
+    stats "$1" | grep 'plexus_tcp_connections_total' | grep 'mtls="true"' |
+        grep 'peer_identity="spiffe://cluster.local/ns/plexus-ingress/sa/plexus-ingress"' |
+        awk '{ n += $2 } END { print n + 0 }'
+}
+
+ingress_gateway() {
+    kubectl apply -f - <<EOF || return 1
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: Gateway
+metadata: { name: ingress, namespace: plexus-ingress }
+spec:
+  selector: { matchLabels: { app: plexus-ingress } }
+  routeNamespaces: [demo]
+  listeners:
+    - { name: http, port: 8080, protocol: HTTP, hosts: [shop.example.com] }
+    - { name: https, port: 8443, protocol: HTTPS, hosts: [shop.example.com], tls: { credentialName: ingress-cert } }
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: TrafficRoute
+metadata: { name: shop, namespace: demo }
+spec:
+  hosts: [shop.example.com]
+  gateways: [plexus-ingress/ingress]
+  http: [{ route: [{ host: echo, subset: v1 }] }]
+EOF
+    i=0
+    while :; do
+        got=$(edge_http /)
+        [ "${got}" != '200 v1' ] || break
+        i=$((i + 1)); [ "${i}" -lt 30 ] || return 1
+        sleep 2
+    done
+    pod=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].metadata.name}')
+    before=$(gateway_peer_count "${pod}")
+    http=$(repeat 5 edge_http /)
+    https=$(repeat 5 edge_https /)
+    other=$(edge_http / -H 'Host: other.example.com')
+    after=$(gateway_peer_count "${pod}")
+    echo "  HTTP: ${http}"
+    echo "  HTTPS: ${https}"
+    echo "  other host: ${other}"
+    echo "  mTLS connections from the gateway on ${pod}: ${before} -> ${after}"
+    [ "${http}" = '5 200 v1' ] && [ "${https}" = '5 200 v1' ] &&
+        [ "${other%% *}" = 404 ] && [ "${after}" -gt "${before}" ]
+}
+
+gateway_tokens() {
+    issuer=https://issuer.example.com
+    minted=$(docker run --rm plexus-echo:dev mint-jwt --issuer "${issuer}" --subject admin --audience shop)
+    jwks=$(echo "${minted}" | sed -n 1p)
+    admin=$(echo "${minted}" | sed -n 2p)
+    forged=$(docker run --rm plexus-echo:dev mint-jwt --issuer "${issuer}" --subject admin --audience shop | sed -n 2p)
+    kubectl apply -f - <<EOF || return 1
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: JwtPolicy
+metadata: { name: shop-users, namespace: plexus-ingress }
+spec:
+  selector: { matchLabels: { app: plexus-ingress } }
+  issuers: [{ issuer: "${issuer}", audiences: [shop], jwks: '${jwks}' }]
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: shop-requests, namespace: plexus-ingress }
+spec:
+  selector: { matchLabels: { app: plexus-ingress } }
+  rules:
+    - paths: ["/public/*"]
+    - from: [{ requestPrincipals: ["${issuer}/admin"] }]
+EOF
+    i=0
+    while :; do
+        got=$(edge_https /private)
+        [ "${got}" != '403 access denied' ] || break
+        i=$((i + 1)); [ "${i}" -lt 30 ] || return 1
+        sleep 2
+    done
+    public=$(repeat 3 edge_https /public/a)
+    private=$(repeat 3 edge_https /private)
+    with_admin=$(repeat 3 edge_https /private -H "authorization: Bearer ${admin}")
+    with_forged=$(repeat 3 edge_https /private -H "authorization: Bearer ${forged}")
+    echo "  GET /public/a: ${public}"
+    echo "  GET /private: ${private}"
+    echo "  GET /private with the admin token: ${with_admin}"
+    echo "  GET /private with a forged token: ${with_forged}"
+    [ "${public}" = '3 200 v1' ] && [ "${private}" = '3 403 access denied' ] &&
+        [ "${with_admin}" = '3 200 v1' ] && [ "${with_forged}" = '3 401 invalid token' ]
+}
+
 # Runs last: it replaces the echo-callers policy with request-level rules.
 request_policy() {
     issuer=https://issuer.example.com
@@ -256,6 +394,8 @@ check 'Unknown captured destination passes through' passthrough
 check 'Meshed client reaches a meshed pod by IP over mTLS' pod_ip_mtls
 check 'Running init-iptables twice adds each jump once' iptables_twice
 check 'AccessPolicy refuses another meshed identity in kind' intruder_refused
+check 'Ingress gateway serves HTTP and HTTPS in kind' ingress_gateway
+check 'Gateway checks tokens in kind' gateway_tokens
 check 'Request conditions and JWT work in kind' request_policy
 
 echo "passed=${passed} failed=${failed}"

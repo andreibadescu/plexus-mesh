@@ -32,5 +32,6 @@ mounts=$(limactl list "${vm}" --format '{{len .Config.Mounts}}')
 
 limactl shell --workdir / "${vm}" mkdir -p /tmp/plexus
 limactl copy "${out}/images.tar" "${root}/deploy/crds.yaml" "${root}/deploy/plexus-control.yaml" \
-    "${root}/test/kind/demo.yaml" "${root}/test/kind/in-vm.sh" "${vm}:/tmp/plexus/"
+    "${root}/deploy/plexus-ingress.yaml" "${root}/test/kind/demo.yaml" "${root}/test/kind/in-vm.sh" \
+    "${vm}:/tmp/plexus/"
 limactl shell --workdir / "${vm}" sudo sh /tmp/plexus/in-vm.sh
