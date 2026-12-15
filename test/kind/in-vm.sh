@@ -585,12 +585,15 @@ deltas() {
     pushes=$(($(control_counter "${after}" plexus_control_pushes_total) - $(control_counter "${before}" plexus_control_pushes_total)))
     sent=$(($(control_counter "${after}" plexus_control_delta_pushes_total) - $(control_counter "${before}" plexus_control_delta_pushes_total)))
     bytes=$(($(control_counter "${after}" plexus_control_push_bytes_total) - $(control_counter "${before}" plexus_control_push_bytes_total)))
+    joined=$(($(control_counter "${after}" plexus_control_connected_proxies) - $(control_counter "${before}" plexus_control_connected_proxies)))
     replicas=$(kubectl -n demo get pod -l app=echo,version=v2 -o name | wc -l)
-    echo "  echo-v2 pods: ${replicas}; pushes for the change: ${pushes}, of them deltas: ${sent}, bytes: ${bytes}"
+    echo "  echo-v2 pods: ${replicas}; new proxies: ${joined}; pushes: ${pushes}, of them deltas: ${sent}, bytes: ${bytes}"
     out=$(tally demo client http://echo.demo:8080/public/a --count 20)
     echo "${out}" | sed 's/^/  /'
     ok=$(echo "${out}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
-    [ "${replicas}" -eq 2 ] && [ "${sent}" -gt 0 ] && [ "${sent}" -eq "${pushes}" ] && [ "${ok}" -eq 20 ]
+    # Only the new pod's sidecar starts with a complete config.
+    [ "${replicas}" -eq 2 ] && [ "${joined}" -eq 1 ] && [ "${sent}" -gt 0 ] &&
+        [ "$((pushes - sent))" -eq "${joined}" ] && [ "${ok}" -eq 20 ]
 }
 
 check 'Pod in an enabled namespace is injected' injected

@@ -59,5 +59,6 @@ any other delta and keep its config.
 #### Scenario: Endpoint changes in kind are sent as deltas
 
 - **WHEN** a meshed deployment is scaled up in kind
-- **THEN** the control plane counts delta pushes for the change, and a meshed
-  client keeps reaching the service over mTLS
+- **THEN** the control plane sends the sidecars that were running deltas and
+  only the new pod's sidecar a complete config, and a meshed client keeps
+  reaching the service over mTLS
