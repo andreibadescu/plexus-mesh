@@ -79,7 +79,10 @@ listeners where it is the socket's local address.
 - The inbound HTTP/2 server between proxies allows 1000 concurrent streams per
   connection, and pings a connection that has been quiet for 30 seconds,
   closing it when the ping is not answered within 20 seconds. Clients wait for
-  a free stream (hyper queues requests beyond the peer's limit).
+  a free stream (hyper queues requests beyond the peer's limit). Until the
+  server's SETTINGS arrive, a client opens at most 100 streams (hyper's
+  default), below this limit and below the 200 that proxies built before this
+  change allow.
 
 ## Recovery
 
