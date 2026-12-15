@@ -333,6 +333,31 @@ EOF
         [ "${with_admin}" = '3 200 v1' ] && [ "${with_forged}" = '3 401 invalid token' ]
 }
 
+# Ambiguous targets get 400, and with the default 30-second idle timeout a
+# connection that stops in the middle of its request headers is closed.
+gateway_limits() {
+    star=$(edge "http://${node_ip}:${http_port}/" -H 'Host: shop.example.com' \
+        -X OPTIONS --request-target '*')
+    semicolon=$(edge_http '/public;x')
+    closed=$(python3 - "${node_ip}" "${http_port}" <<'EOF'
+import socket, sys, time
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=60)
+s.sendall(b"GET / HTTP/1.1\r\nHost: shop.example.com\r\nx-slow: ")
+start = time.monotonic()
+try:
+    data = s.recv(4096)
+except OSError:
+    data = b""
+print(round(time.monotonic() - start), len(data))
+EOF
+    ) || return 1
+    echo "  OPTIONS *: ${star}"
+    echo "  GET /public;x: ${semicolon}"
+    echo "  partial request headers: closed after ${closed% *} s with ${closed#* } bytes"
+    [ "${star%% *}" = 400 ] && [ "${semicolon%% *}" = 400 ] &&
+        [ "${closed% *}" -ge 25 ] && [ "${closed% *}" -le 40 ] && [ "${closed#* }" = 0 ]
+}
+
 # Runs last: it replaces the echo-callers policy with request-level rules.
 request_policy() {
     issuer=https://issuer.example.com
@@ -396,6 +421,7 @@ check 'Running init-iptables twice adds each jump once' iptables_twice
 check 'AccessPolicy refuses another meshed identity in kind' intruder_refused
 check 'Ingress gateway serves HTTP and HTTPS in kind' ingress_gateway
 check 'Gateway checks tokens in kind' gateway_tokens
+check 'Gateway limits hold in kind' gateway_limits
 check 'Request conditions and JWT work in kind' request_policy
 
 echo "passed=${passed} failed=${failed}"

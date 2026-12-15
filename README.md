@@ -156,9 +156,12 @@ so only rules without `principals` or `namespaces` can admit them.
 Rules can also name `methods`, `paths` and `headers`, and sources can name
 `requestPrincipals` (`<issuer>/<subject>` of a verified JWT). Paths, header values
 and principals match exactly, by prefix (`/api/*`) or by suffix (`*.css`), and
-`*` matches any value. A `JwtPolicy` lists the issuers whose bearer tokens a
-workload accepts, with their public keys as an inline JSON Web Key Set. Tokens
-must carry `exp` unless the issuer sets `allowMissingExpiry: true`:
+`*` matches any value. A header sent on several lines matches an `ALLOW` rule
+only by its combined value (`a, b`), and a `DENY` rule by any line, any
+comma-separated element or the combined value. A `JwtPolicy` lists the issuers
+whose bearer tokens a workload accepts, with their public keys as an inline JSON
+Web Key Set. Tokens must carry `exp` unless the issuer sets
+`allowMissingExpiry: true`:
 
 ```yaml
 apiVersion: mesh.plexus.dev/v1alpha1
@@ -240,13 +243,23 @@ spec:
     - route: [{ host: web }]
 ```
 
-Requests for other hosts get 404. The gateway calls mesh services over mTLS with
-its own identity (`spiffe://cluster.local/ns/plexus-ingress/sa/plexus-ingress`),
-so their access policies must admit it. It keeps the Host header (or sets it to
-the URI authority of an absolute-form or HTTP/2 request), sets
-`x-forwarded-proto` and appends the client address to `x-forwarded-for`. Only
-one listener per port is used: the first Gateway in name order wins it, and the
-first route in namespace and name order wins a host.
+Requests for other hosts get 404, and host names match exactly, so
+`shop.example.com.` with a trailing dot gets 404 too. The gateway calls mesh
+services over mTLS with its own identity
+(`spiffe://cluster.local/ns/plexus-ingress/sa/plexus-ingress`), so their access
+policies must admit it. It keeps the Host header (or sets it to the URI
+authority of an absolute-form or HTTP/2 request), sets `x-forwarded-proto` and
+appends the client address to `x-forwarded-for`. Only one listener per port is
+used: the first Gateway in name order wins it, and the first route in namespace
+and name order wins a host.
+
+A gateway connection that has had no request in progress for 30 seconds is
+closed, including one that is still sending its request headers; a request in
+progress is never cut. Each listener holds at most 10000 connections and closes
+further ones as soon as it accepts them, counting them in
+`plexus_connections_overflow_total`. Set `PLEXUS_GATEWAY_IDLE_SECONDS` and
+`PLEXUS_GATEWAY_MAX_CONNECTIONS` on the gateway container to change them. Only a
+route `timeout` bounds a request whose body or response is slow.
 
 `AccessPolicy` and `JwtPolicy` objects that select the gateway pods check every
 request at their listeners, as on a port checked per request but with no peer
@@ -306,8 +319,12 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   sniffer before being treated as plaintext.
 - On ports checked per request, paths are normalized before matching (`.` and
   `..` segments removed, repeated slashes merged, encoded unreserved characters
-  decoded) and the application receives the normalized path. Paths with an
-  encoded `/` or `\` get 400. Tokens are forwarded to the application unchanged.
+  decoded) and the application receives the normalized path. Requests that an
+  application could read differently get 400: paths with an encoded `/` or `\`,
+  with `;` or `%3B` (path parameters), targets that are not paths (CONNECT,
+  `OPTIONS *`) and more than one Host header. The Host header is set to the URI
+  authority of absolute-form and HTTP/2 requests before the checks. Tokens are
+  forwarded to the application unchanged.
   Key sets are inline; fetching them from a URL is not supported yet.
 - Gateway TLS keys stay in the gateway pod: the proxy reads them from the mounted
   Secret, and neither the control plane nor PXDS sees them. The control plane
@@ -315,9 +332,9 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   seconds and keeps the previous certificate if a new one does not load. A
   config whose credential is missing is rejected and retried until it appears.
   Credential names are directory names, so reads stay under `/etc/plexus/certs`.
-- Gateways normalize every request path as above and answer 400 to a request
-  with more than one Host header. They append the client address to
-  `x-forwarded-for`; entries before it come from the client.
+- Gateways check every request as above, with or without policies. They append
+  the client address to `x-forwarded-for`; entries before it come from the
+  client.
 - Service ports named `https` (or with `appProtocol: https`) are TCP: their
   traffic is TLS that the proxy cannot read.
 - Capture is IPv4 only.
@@ -371,7 +388,7 @@ independent review, then `./flow NAME ready SHA`.
 | Hardening (done) | Pod-IP mTLS, NACK retry, repeatable capture, localhost proxy list |
 | Policy (done) | `AccessPolicy` and `MtlsPolicy` with per-namespace and per-workload scope |
 | L7 policy (done) | Path, method and header conditions, JWT authentication |
-| Ingress gateway (done) | `Gateway` listeners for HTTP and HTTPS, edge token and request checks, token hardening |
+| Ingress gateway (done) | `Gateway` listeners for HTTP and HTTPS, edge token and request checks, token hardening, connection limits |
 | Egress gateway | A mesh exit point for external services |
 | Efficiency | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
 | Ambient | Node-level L4 proxy integrated with the plexus CNI |
