@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow};
 use plexus_api::v1::certificates_client::CertificatesClient;
 use plexus_api::v1::discovery_client::DiscoveryClient;
-use plexus_api::v1::{DiscoveryRequest, Node, SignRequest};
+use plexus_api::v1::{self as pb, DiscoveryRequest, DiscoveryResponse, Node, SignRequest};
 use plexus_identity::{WorkloadCert, generate_csr};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -116,11 +116,85 @@ pub async fn rotate(state: Arc<ProxyState>, channel: Channel, token: TokenSource
     }
 }
 
+/// The PXDS config of the version the proxy applied: the base of deltas.
+#[derive(Debug, Default)]
+pub struct Applied {
+    pub version: String,
+    pub config: Option<pb::ProxyConfig>,
+}
+
+/// The complete config a response gives: its config, or its delta applied to
+/// the config of the version the proxy runs.
+fn complete_config(applied: &Applied, resp: DiscoveryResponse) -> Result<pb::ProxyConfig> {
+    match (resp.config, resp.delta) {
+        (Some(config), None) => Ok(config),
+        (None, Some(delta)) => match &applied.config {
+            Some(base) if applied.version == delta.base_version => {
+                plexus_api::delta::apply(base, &delta).map_err(|e| anyhow!(e))
+            }
+            _ => Err(anyhow!(
+                "delta for version {:?}, but version {:?} is applied",
+                delta.base_version,
+                applied.version
+            )),
+        },
+        _ => Err(anyhow!("response needs exactly one of config and delta")),
+    }
+}
+
+/// Apply one response and build the ACK or NACK for it. `applied` changes only
+/// when the config is applied.
+pub async fn handle_response(
+    state: &Arc<ProxyState>,
+    applied: &mut Applied,
+    resp: DiscoveryResponse,
+) -> DiscoveryRequest {
+    let version = resp.version_info.clone();
+    let nonce = resp.nonce.clone();
+    let result = async {
+        let config = complete_config(applied, resp)?;
+        let cfg = Config::try_from(config.clone())?;
+        state.apply(&version, cfg).await?;
+        Ok::<_, anyhow::Error>(config)
+    }
+    .await;
+    match result {
+        Ok(config) => {
+            tracing::info!(%version, "config applied");
+            *applied = Applied {
+                version: version.clone(),
+                config: Some(config),
+            };
+            DiscoveryRequest {
+                version_info: version,
+                response_nonce: nonce,
+                ..Default::default()
+            }
+        }
+        Err(e) => {
+            state.metrics.config_nacks.inc();
+            tracing::warn!(%version, error = %format!("{e:#}"), "config rejected");
+            DiscoveryRequest {
+                version_info: state.version.load().to_string(),
+                response_nonce: nonce,
+                error_detail: format!("{e:#}"),
+                ..Default::default()
+            }
+        }
+    }
+}
+
 /// Run the PXDS stream forever, reconnecting with backoff.
 pub async fn discovery(state: Arc<ProxyState>, channel: Channel, token: TokenSource, node: Node) {
     let mut backoff = MIN_BACKOFF;
+    // Kept across streams, so a control plane can send deltas on it after a reconnect.
+    let mut applied = Applied::default();
+    let node = Node {
+        accepts_deltas: true,
+        ..node
+    };
     loop {
-        match stream_once(&state, &channel, &token, &node).await {
+        match stream_once(&state, &channel, &token, &node, &mut applied).await {
             Ok(received) => {
                 tracing::warn!("discovery stream closed");
                 if received {
@@ -145,6 +219,7 @@ async fn stream_once(
     channel: &Channel,
     token: &TokenSource,
     node: &Node,
+    applied: &mut Applied,
 ) -> Result<bool, (anyhow::Error, bool)> {
     let (tx, rx) = mpsc::channel(4);
     let first = DiscoveryRequest {
@@ -170,35 +245,105 @@ async fn stream_once(
             Err(e) => return Err((anyhow!(e), received)),
         };
         received = true;
-        let applied = match resp.config {
-            Some(pc) => match Config::try_from(pc) {
-                Ok(cfg) => state.apply(&resp.version_info, cfg).await,
-                Err(e) => Err(anyhow!(e)),
-            },
-            None => Err(anyhow!("response without config")),
-        };
-        let reply = match applied {
-            Ok(()) => {
-                tracing::info!(version = %resp.version_info, "config applied");
-                DiscoveryRequest {
-                    version_info: resp.version_info,
-                    response_nonce: resp.nonce,
-                    ..Default::default()
-                }
-            }
-            Err(e) => {
-                state.metrics.config_nacks.inc();
-                tracing::warn!(version = %resp.version_info, error = %format!("{e:#}"), "config rejected");
-                DiscoveryRequest {
-                    version_info: state.version.load().to_string(),
-                    response_nonce: resp.nonce,
-                    error_detail: format!("{e:#}"),
-                    ..Default::default()
-                }
-            }
-        };
+        let reply = handle_response(state, applied, resp).await;
         if tx.send(reply).await.is_err() {
             return Ok(received);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GatewayLimits;
+    use plexus_api::v1::{Cluster, ConfigDelta, InboundPolicy};
+    use plexus_identity::CertStore;
+
+    fn response(
+        version: &str,
+        config: Option<pb::ProxyConfig>,
+        delta: Option<ConfigDelta>,
+    ) -> DiscoveryResponse {
+        DiscoveryResponse {
+            version_info: version.into(),
+            nonce: version.into(),
+            config,
+            delta,
+        }
+    }
+
+    fn cluster(name: &str) -> Cluster {
+        Cluster {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delta_for_another_version_is_rejected() {
+        let state = ProxyState::new(
+            CertStore::new("cluster.local"),
+            std::env::temp_dir(),
+            GatewayLimits::default(),
+        )
+        .unwrap();
+        let mut applied = Applied::default();
+        let v1 = pb::ProxyConfig {
+            clusters: vec![cluster("a")],
+            inbound: Some(InboundPolicy::default()),
+            ..Default::default()
+        };
+        let ack = handle_response(&state, &mut applied, response("v1", Some(v1), None)).await;
+        assert_eq!(
+            (ack.version_info.as_str(), ack.error_detail.as_str()),
+            ("v1", "")
+        );
+
+        let stale = ConfigDelta {
+            base_version: "v0".into(),
+            clusters: vec![cluster("b")],
+            ..Default::default()
+        };
+        let nack = handle_response(&state, &mut applied, response("v2", None, Some(stale))).await;
+        assert_eq!(nack.version_info, "v1");
+        assert_eq!(nack.response_nonce, "v2");
+        assert_eq!(
+            nack.error_detail,
+            r#"delta for version "v0", but version "v1" is applied"#
+        );
+        assert_eq!(state.version.load().as_str(), "v1");
+        assert_eq!(applied.version, "v1");
+        let names: Vec<_> = state.config.load().clusters.keys().cloned().collect();
+        assert_eq!(names, vec!["a".to_owned()]);
+
+        let both = handle_response(
+            &state,
+            &mut applied,
+            response(
+                "v2",
+                Some(pb::ProxyConfig::default()),
+                Some(ConfigDelta::default()),
+            ),
+        )
+        .await;
+        assert_eq!(
+            both.error_detail,
+            "response needs exactly one of config and delta"
+        );
+
+        let good = ConfigDelta {
+            base_version: "v1".into(),
+            clusters: vec![cluster("b")],
+            ..Default::default()
+        };
+        let ack = handle_response(&state, &mut applied, response("v2", None, Some(good))).await;
+        assert_eq!(
+            (ack.version_info.as_str(), ack.error_detail.as_str()),
+            ("v2", "")
+        );
+        assert_eq!(state.version.load().as_str(), "v2");
+        let mut names: Vec<_> = state.config.load().clusters.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, vec!["a".to_owned(), "b".to_owned()]);
     }
 }

@@ -562,6 +562,37 @@ EOF
     [ "${summary}" = "5 5 5 5 5" ]
 }
 
+control_stats() {
+    kubectl -n plexus-system port-forward deploy/plexus-control 25014:15014 >/dev/null 2>&1 &
+    pf=$!
+    sleep 2
+    curl -fsS http://127.0.0.1:25014/metrics || true
+    kill "${pf}" 2>/dev/null || true
+    wait "${pf}" 2>/dev/null || true
+}
+
+control_counter() {
+    echo "$1" | awk -v name="$2" '$1 == name { print $2 }'
+}
+
+deltas() {
+    before=$(control_stats)
+    kubectl -n demo scale deploy/echo-v2 --replicas=2 >/dev/null || return 1
+    kubectl -n demo rollout status deploy/echo-v2 --timeout=120s >/dev/null || return 1
+    # The new pod's endpoint reaches the control plane once the pod is ready.
+    sleep 5
+    after=$(control_stats)
+    pushes=$(($(control_counter "${after}" plexus_control_pushes_total) - $(control_counter "${before}" plexus_control_pushes_total)))
+    sent=$(($(control_counter "${after}" plexus_control_delta_pushes_total) - $(control_counter "${before}" plexus_control_delta_pushes_total)))
+    bytes=$(($(control_counter "${after}" plexus_control_push_bytes_total) - $(control_counter "${before}" plexus_control_push_bytes_total)))
+    replicas=$(kubectl -n demo get pod -l app=echo,version=v2 -o name | wc -l)
+    echo "  echo-v2 pods: ${replicas}; pushes for the change: ${pushes}, of them deltas: ${sent}, bytes: ${bytes}"
+    out=$(tally demo client http://echo.demo:8080/public/a --count 20)
+    echo "${out}" | sed 's/^/  /'
+    ok=$(echo "${out}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
+    [ "${replicas}" -eq 2 ] && [ "${sent}" -gt 0 ] && [ "${sent}" -eq "${pushes}" ] && [ "${ok}" -eq 20 ]
+}
+
 check 'Pod in an enabled namespace is injected' injected
 check 'Pod that opts out is not injected' opted_out
 check 'Kubelet probes work in STRICT mode' probes_work
@@ -579,6 +610,7 @@ check 'Gateway limits hold in kind' gateway_limits
 check 'Egress gateway carries external traffic in kind' egress_gateway
 check 'Registry-only mesh refuses unregistered destinations in kind' registry_only
 check 'Request conditions and JWT work in kind' request_policy
+check 'Endpoint changes in kind are sent as deltas' deltas
 
 echo "passed=${passed} failed=${failed}"
 if [ "${failed}" -ne 0 ]; then

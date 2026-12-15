@@ -1,6 +1,7 @@
 syntax = "proto3";
 
-// Plexus Discovery Service (PXDS): one stream per proxy carrying full config snapshots.
+// Plexus Discovery Service (PXDS): one stream per proxy carrying its config,
+// complete or as deltas on the version it applied.
 package plexus.mesh.v1;
 
 service Discovery {
@@ -18,6 +19,8 @@ message Node {
   repeated Label labels = 5;
   // Set by the control plane from the authenticated token; ignored from proxies.
   string service_account = 6;
+  // The proxy can apply ConfigDelta responses.
+  bool accepts_deltas = 7;
 }
 
 message Label {
@@ -37,9 +40,38 @@ message DiscoveryRequest {
 }
 
 message DiscoveryResponse {
+  // Version of the complete config, also when it is sent as a delta.
   string version_info = 1;
   string nonce = 2;
+  // A complete config. Exactly one of config and delta is set.
   ProxyConfig config = 3;
+  // Changes to the config of version delta.base_version.
+  ConfigDelta delta = 4;
+}
+
+// Resources added or changed replace those with the same key: listeners, route
+// tables and clusters by name, outbound services and mesh endpoints by
+// "address:port", external destinations by "host:port". Removed resources are
+// listed by key.
+message ConfigDelta {
+  // The version this delta applies to; any other version must reject it.
+  string base_version = 1;
+  repeated Listener listeners = 2;
+  repeated RouteTable route_tables = 3;
+  repeated Cluster clusters = 4;
+  repeated OutboundService outbound_services = 5;
+  repeated MeshEndpoint mesh_endpoints = 6;
+  repeated ExternalDestination external_destinations = 7;
+  repeated string removed_listeners = 8;
+  repeated string removed_route_tables = 9;
+  repeated string removed_clusters = 10;
+  repeated string removed_outbound_services = 11;
+  repeated string removed_mesh_endpoints = 12;
+  repeated string removed_external_destinations = 13;
+  // Set when the inbound policy changed.
+  InboundPolicy inbound = 14;
+  // Set when the outbound policy changed.
+  optional OutboundPolicy outbound_policy = 15;
 }
 
 message ProxyConfig {

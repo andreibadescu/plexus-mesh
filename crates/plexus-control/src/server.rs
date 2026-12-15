@@ -11,13 +11,17 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use plexus_api::delta;
 use plexus_api::v1::certificates_server::Certificates;
 use plexus_api::v1::discovery_server::Discovery;
-use plexus_api::v1::{DiscoveryRequest, DiscoveryResponse, Node, SignRequest, SignResponse};
+use plexus_api::v1::{
+    self as pb, DiscoveryRequest, DiscoveryResponse, Node, SignRequest, SignResponse,
+};
 use plexus_identity::{Ca, SpiffeId};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
+use prost::Message;
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -41,6 +45,7 @@ pub struct ProxyStatus {
     pub sent_version: String,
     pub acked_version: String,
     pub last_nack: Option<Nack>,
+    pub accepts_deltas: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +58,8 @@ pub struct Nack {
 pub struct ControlMetrics {
     registry: Registry,
     pub pushes: Counter,
+    pub delta_pushes: Counter,
+    pub push_bytes: Counter,
     pub nacks: Counter,
     pub certificates: Counter,
     pub connected: Gauge,
@@ -71,6 +78,16 @@ impl ControlMetrics {
             "plexus_control_pushes",
             "Config versions sent to proxies",
             pushes,
+        );
+        m.registry.register(
+            "plexus_control_delta_pushes",
+            "Config versions sent to proxies as deltas",
+            m.delta_pushes.clone(),
+        );
+        m.registry.register(
+            "plexus_control_push_bytes",
+            "Encoded size of the config responses sent to proxies",
+            m.push_bytes.clone(),
         );
         m.registry.register(
             "plexus_control_nacks",
@@ -204,6 +221,7 @@ impl Discovery for DiscoveryService {
                     sent_version: String::new(),
                     acked_version: first.version_info.clone(),
                     last_nack: None,
+                    accepts_deltas: node.accepts_deltas,
                 },
             );
         state.metrics.connected.inc();
@@ -232,6 +250,13 @@ impl Discovery for DiscoveryService {
     }
 }
 
+/// A response the proxy has not answered yet.
+struct Sent {
+    version: String,
+    /// The version a delta was built on; `None` for a complete config.
+    base: Option<String>,
+}
+
 async fn serve_stream(
     state: &ControlState,
     stream_id: u64,
@@ -245,8 +270,11 @@ async fn serve_stream(
     let mut current = proxy_version;
     let mut rejected = String::new();
     let mut rejected_at: Option<tokio::time::Instant> = None;
-    // Nonce -> version sent; bounded in case a proxy stops answering.
-    let mut pending: BTreeMap<u64, String> = BTreeMap::new();
+    // The version and config the proxy runs once it has applied everything
+    // sent: the base of the next delta. `None` sends a complete config.
+    let mut base: Option<(String, pb::ProxyConfig)> = None;
+    // Nonce -> response sent; bounded in case a proxy stops answering.
+    let mut pending: BTreeMap<u64, Sent> = BTreeMap::new();
     let mut nonce = 0u64;
     let mut dirty = true;
     loop {
@@ -255,22 +283,46 @@ async fn serve_stream(
             let model = mesh.borrow_and_update().clone();
             let cfg = translate::proxy_config(&model, node);
             let version = translate::version(&cfg);
+            if version == current && base.is_none() && nonce == 0 {
+                // The proxy already runs this config.
+                base = Some((version.clone(), cfg.clone()));
+            }
             if version != current && version != rejected {
                 nonce += 1;
-                pending.insert(nonce, version.clone());
+                let (config, delta) = match &base {
+                    Some((base_version, base_cfg)) if node.accepts_deltas => {
+                        (None, Some(delta::diff(base_cfg, &cfg, base_version)))
+                    }
+                    _ => (Some(cfg.clone()), None),
+                };
+                pending.insert(
+                    nonce,
+                    Sent {
+                        version: version.clone(),
+                        base: delta.as_ref().map(|d| d.base_version.clone()),
+                    },
+                );
                 while pending.len() > MAX_PENDING_NONCES {
                     pending.pop_first();
                 }
                 let resp = DiscoveryResponse {
                     version_info: version.clone(),
                     nonce: nonce.to_string(),
-                    config: Some(cfg),
+                    config,
+                    delta,
                 };
+                let bytes = u64::try_from(resp.encoded_len()).unwrap_or(u64::MAX);
+                let is_delta = resp.delta.is_some();
                 if tx.send(Ok(resp)).await.is_err() {
                     return;
                 }
                 state.metrics.pushes.inc();
+                state.metrics.push_bytes.inc_by(bytes);
+                if is_delta {
+                    state.metrics.delta_pushes.inc();
+                }
                 state.update(stream_id, |p| p.sent_version = version.clone());
+                base = Some((version.clone(), cfg));
                 current = version;
             }
         }
@@ -290,24 +342,33 @@ async fn serve_stream(
             }
             msg = inbound.message() => {
                 let Ok(Some(req)) = msg else { return };
-                let version = req
-                    .response_nonce
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|n| pending.remove(&n))
-                    .unwrap_or_default();
+                let answered = req.response_nonce.parse::<u64>().ok();
+                let sent = answered.and_then(|n| pending.remove(&n));
                 if req.error_detail.is_empty() {
                     state.update(stream_id, |p| p.acked_version = req.version_info.clone());
+                    continue;
+                }
+                state.metrics.nacks.inc();
+                let (version, delta_base) = sent.map_or((String::new(), None), |s| (s.version, s.base));
+                tracing::warn!(proxy = %node.id, %version, error = %req.error_detail, "config rejected by proxy");
+                state.update(stream_id, |p| {
+                    p.acked_version = req.version_info.clone();
+                    p.last_nack = Some(Nack { version: version.clone(), error: req.error_detail.clone() });
+                });
+                if delta_base.as_ref().is_some_and(|b| *b != req.version_info) {
+                    // The proxy never had the delta's base: it rejected the
+                    // response the delta was built on. Unless newer responses
+                    // follow, send the complete config now.
+                    if answered == Some(nonce) {
+                        base = None;
+                        current = req.version_info.clone();
+                        dirty = true;
+                    }
                 } else {
-                    state.metrics.nacks.inc();
-                    tracing::warn!(proxy = %node.id, %version, error = %req.error_detail, "config rejected by proxy");
-                    rejected = version.clone();
+                    base = None;
+                    rejected = version;
                     rejected_at = Some(tokio::time::Instant::now());
                     current = req.version_info.clone();
-                    state.update(stream_id, |p| {
-                        p.acked_version = req.version_info.clone();
-                        p.last_nack = Some(Nack { version, error: req.error_detail.clone() });
-                    });
                 }
             }
         }

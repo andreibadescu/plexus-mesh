@@ -46,6 +46,14 @@ Label a namespace and its pods get a sidecar that gives them:
 - **Observability**: Prometheus metrics, config dump, certificate info and
   control plane views of connected proxies and NACKs. A rejected config version is
   retried every 5 seconds until it applies.
+- **Delta config updates**: after its first complete config, a proxy receives
+  only the listeners, route tables, clusters, service addresses, mesh endpoints
+  and external hosts that changed, so a new endpoint resends one service's
+  clusters instead of the whole mesh. A rejected config, or a reconnect from an
+  older version, is followed by a complete config. Proxies and a control plane
+  built before deltas keep exchanging complete configs. The control plane counts
+  `plexus_control_delta_pushes_total` and the bytes of all pushes in
+  `plexus_control_push_bytes_total`.
 
 ```text
  clients ── HTTP or HTTPS ──► plexus-proxy gateway ── mTLS ──► sidecars

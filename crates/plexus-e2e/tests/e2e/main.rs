@@ -6,6 +6,7 @@
 
 mod access_policy;
 mod common;
+mod config_deltas;
 mod config_distribution;
 mod egress;
 mod gateway;
