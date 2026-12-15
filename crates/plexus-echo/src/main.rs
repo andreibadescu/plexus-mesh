@@ -35,7 +35,7 @@ enum Command {
         #[arg(long = "header", value_parser = parse_header)]
         headers: Vec<(String, String)>,
         /// PEM CA certificates to trust for an https URL.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         ca_pem: Option<String>,
     },
     /// Send one GET to URL and print the status and body.
