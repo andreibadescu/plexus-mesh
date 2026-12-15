@@ -42,6 +42,12 @@ case "$mode" in
     security|image) require trivy tar mktemp mkdir rm ;;
     sbom) require trivy ;;
 esac
+# Accepted findings, each scoped to the paths it was approved for.
+case "$mode" in
+    security|image|sbom)
+        [ -f .trivyignore.yaml ] && [ ! -L .trivyignore.yaml ] ||
+            fail 'Missing .trivyignore.yaml. Scans read accepted findings from it.' ;;
+esac
 if [ "$mode" = image ]; then
     require jq mv
     command -v sha256sum >/dev/null 2>&1 || require shasum
@@ -51,7 +57,8 @@ fi
 scan() {
     target=$1
     shift
-    trivy "$target" --disable-telemetry --offline-scan --skip-version-check "$@"
+    trivy "$target" --disable-telemetry --offline-scan --skip-version-check \
+        --ignorefile .trivyignore.yaml "$@"
 }
 gate() {
     kind=$1

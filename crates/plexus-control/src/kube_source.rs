@@ -84,8 +84,9 @@ pub const DATAPLANE_LABEL: &str = "plexus.dev/dataplane";
 pub const AMBIENT: &str = "ambient";
 
 /// A pod whose traffic its node proxy carries: labelled ambient, with the
-/// wait container, without a sidecar, not on the host network, with IPv4
-/// addresses only and not finished.
+/// wait container the webhook adds for `proxy_image` (see
+/// [`crate::inject::is_ambient_wait`]), without a sidecar, not on the host
+/// network, with IPv4 addresses only and not finished.
 ///
 /// The wait container shows that the pod was admitted as ambient: init
 /// containers cannot be added later, so a pod labelled after admission, or
@@ -94,7 +95,7 @@ pub const AMBIENT: &str = "ambient";
 /// is not served and stays in its wait container. Readiness does not
 /// matter: a pod that is starting or shutting down still needs its traffic
 /// carried, and leaving the list would remove its capture.
-pub fn is_ambient(pod: &Pod) -> bool {
+pub fn is_ambient(pod: &Pod, proxy_image: &str) -> bool {
     let status = pod.status.as_ref();
     let waits = pod
         .spec
@@ -102,7 +103,7 @@ pub fn is_ambient(pod: &Pod) -> bool {
         .and_then(|s| s.init_containers.as_ref())
         .is_some_and(|c| {
             c.iter()
-                .any(|c| c.name == crate::inject::AMBIENT_WAIT_CONTAINER)
+                .any(|c| crate::inject::is_ambient_wait(c, proxy_image))
         });
     let ipv4_only = status.is_some_and(|s| {
         s.pod_ip
@@ -154,8 +155,9 @@ fn named<K: Resource, S>(objects: &[Arc<K>], spec: impl Fn(&K) -> S) -> Vec<Name
         .collect()
 }
 
-/// Pure translation from Kubernetes objects to the mesh model.
-pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
+/// Pure translation from Kubernetes objects to the mesh model. `proxy_image`
+/// is the injector's proxy image, whose wait container makes a pod ambient.
+pub fn build_mesh(settings: &MeshSettings, proxy_image: &str, o: &Objects) -> Mesh {
     let (services, slices, pods) = (&o.services, &o.slices, &o.pods);
     let pods_by_name: BTreeMap<(String, String), &Pod> = pods
         .iter()
@@ -236,7 +238,9 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                     }),
                     // Gateway listeners serve edge traffic, not mesh mTLS;
                     // ambient pods get it from their node proxy.
-                    mesh: pod.is_some_and(|p| (has_sidecar(p) && !is_gateway(p)) || is_ambient(p)),
+                    mesh: pod.is_some_and(|p| {
+                        (has_sidecar(p) && !is_gateway(p)) || is_ambient(p, proxy_image)
+                    }),
                 });
             }
         }
@@ -262,7 +266,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
         proxy_scopes: named(&o.proxy_scopes, |s| s.spec.clone()),
         workloads: pods
             .iter()
-            .filter(|p| has_sidecar(p) || is_ambient(p))
+            .filter(|p| has_sidecar(p) || is_ambient(p, proxy_image))
             .map(|p| Workload {
                 namespace: p.namespace().unwrap_or_default(),
                 name: p.name_any(),
@@ -280,7 +284,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                 gateway: is_gateway(p),
                 ready: is_ready(p),
                 node: p.spec.as_ref().and_then(|s| s.node_name.clone()),
-                ambient: is_ambient(p),
+                ambient: is_ambient(p, proxy_image),
             })
             .collect(),
     };
@@ -324,6 +328,7 @@ impl Stores {
 pub async fn run(
     client: Client,
     settings: MeshSettings,
+    proxy_image: String,
     tx: watch::Sender<Arc<Mesh>>,
 ) -> Result<()> {
     let notify = Arc::new(Notify::new());
@@ -383,7 +388,7 @@ pub async fn run(
     stores.proxy_scopes.wait_until_ready().await?;
     tracing::info!("kubernetes caches synced");
     loop {
-        let mesh = build_mesh(&settings, &stores.snapshot());
+        let mesh = build_mesh(&settings, &proxy_image, &stores.snapshot());
         tx.send_if_modified(|current| {
             if **current == mesh {
                 false
@@ -400,6 +405,16 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The proxy image the injector is configured with.
+    const PROXY_IMAGE: &str = "ghcr.io/example/plexus-proxy:0.1.0";
+
+    /// The wait container as the webhook adds it, with `image`.
+    fn wait_container(image: &str) -> serde_json::Value {
+        serde_json::json!({ "name": crate::inject::AMBIENT_WAIT_CONTAINER, "image": image,
+                            "args": [crate::inject::AMBIENT_WAIT_ARG],
+                            "securityContext": { "runAsNonRoot": true } })
+    }
 
     fn obj<T: DeserializeOwned>(v: serde_json::Value) -> Arc<T> {
         Arc::new(serde_json::from_value(v).unwrap())
@@ -450,7 +465,7 @@ mod tests {
             }))],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         let svc = &mesh.services[0];
         assert_eq!(svc.ports[0].protocol, AppProtocol::Http);
         assert_eq!(
@@ -521,7 +536,7 @@ mod tests {
             }))],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         let gw = &mesh.gateways[0];
         assert_eq!(
             (gw.namespace.as_str(), gw.name.as_str()),
@@ -589,7 +604,7 @@ mod tests {
             }))],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         let es = &mesh.external_services[0];
         assert_eq!((es.namespace.as_str(), es.name.as_str()), ("shop", "api"));
         assert_eq!(es.spec.hosts, ["api.example.com"]);
@@ -638,7 +653,7 @@ mod tests {
             }))],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         assert_eq!(
             mesh.workloads[0].address,
             Some("10.244.0.8".parse().unwrap())
@@ -661,7 +676,7 @@ mod tests {
             "metadata": { "name": name, "namespace": "shop",
                           "labels": { "app": name, DATAPLANE_LABEL: AMBIENT } },
             "spec": { "serviceAccountName": name, "nodeName": node,
-                      "initContainers": [{ "name": crate::inject::AMBIENT_WAIT_CONTAINER }],
+                      "initContainers": [wait_container(PROXY_IMAGE)],
                       "containers": [{ "name": "app" }] },
             "status": { "podIP": ip, "phase": "Running",
                         "conditions": [{ "type": "Ready", "status": "True" }] }
@@ -696,7 +711,7 @@ mod tests {
             }))],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         assert_eq!(ambient_names(&mesh, "node-a"), ["api-1"]);
         assert_eq!(ambient_names(&mesh, "node-b"), ["job-1"]);
         let w = &mesh.workloads[0];
@@ -741,7 +756,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         assert!(ambient_names(&mesh, "node-a").is_empty());
         let names: Vec<_> = mesh.workloads.iter().map(|w| w.name.as_str()).collect();
         assert_eq!(names, ["sidecar-1"], "only the sidecar pod is a workload");
@@ -780,7 +795,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         assert_eq!(ambient_names(&mesh, "node-a"), ["starting-1", "stopping-1"]);
         assert!(mesh.workloads.iter().all(|w| !w.ready));
     }
@@ -808,7 +823,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         assert_eq!(ambient_names(&mesh, "node-a"), ["admitted-1"]);
         let names: Vec<_> = mesh.workloads.iter().map(|w| w.name.as_str()).collect();
         assert_eq!(names, ["admitted-1"], "the others are ordinary pods");
@@ -840,8 +855,78 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
         assert_eq!(ambient_names(&mesh, "node-a"), ["v4-1"]);
         assert_eq!(mesh.workloads.len(), 1, "the others are not workloads");
+    }
+
+    /// Scenario: A pod whose wait container does not wait is not ambient
+    #[test]
+    fn a_pod_whose_wait_container_does_not_wait_is_not_ambient() {
+        let wait = |patch: serde_json::Value| {
+            let mut c = wait_container(PROXY_IMAGE);
+            json_patch::merge(&mut c, &patch);
+            serde_json::json!({ "spec": { "initContainers": [c] } })
+        };
+        let pods = [
+            ("admitted-1", serde_json::json!({})),
+            // Another tag or a digest of the proxy repository: an upgrade.
+            (
+                "older-1",
+                wait(serde_json::json!({ "image": "ghcr.io/example/plexus-proxy:0.0.9" })),
+            ),
+            (
+                "digest-1",
+                wait(serde_json::json!({ "image": "ghcr.io/example/plexus-proxy@sha256:0123" })),
+            ),
+            (
+                "other-image-1",
+                wait(serde_json::json!({ "image": "ghcr.io/example/busybox:0.1.0" })),
+            ),
+            (
+                "other-registry-1",
+                wait(serde_json::json!({ "image": "evil.example/example/plexus-proxy:0.1.0" })),
+            ),
+            ("no-image-1", wait(serde_json::json!({ "image": null }))),
+            (
+                "command-1",
+                wait(serde_json::json!({ "command": ["/bin/true"] })),
+            ),
+            (
+                "help-1",
+                wait(serde_json::json!({ "args": ["ambient-wait", "--help"] })),
+            ),
+            ("run-1", wait(serde_json::json!({ "args": ["run"] }))),
+            ("no-args-1", wait(serde_json::json!({ "args": null }))),
+            (
+                "restartable-1",
+                wait(serde_json::json!({ "restartPolicy": "Always" })),
+            ),
+            (
+                "renamed-1",
+                wait(serde_json::json!({ "name": "plexus-ambient-wait-2" })),
+            ),
+        ];
+        let objects = Objects {
+            pods: pods
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, extra))| {
+                    ambient_pod(name, "node-a", &format!("10.244.0.{}", 20 + i), extra)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), PROXY_IMAGE, &objects);
+        assert_eq!(
+            ambient_names(&mesh, "node-a"),
+            ["admitted-1", "digest-1", "older-1"]
+        );
+        let names: Vec<_> = mesh.workloads.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["admitted-1", "digest-1", "older-1"],
+            "the others are ordinary pods"
+        );
     }
 }

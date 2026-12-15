@@ -439,7 +439,12 @@ when they are recreated. A pod is ambient only with both the label and the
 wait container, which a pod cannot gain after it is created: labelling a
 running pod, or creating a labelled pod in a namespace without
 `plexus-dataplane=ambient`, leaves it an ordinary pod. Recreate it in an
-ambient namespace instead.
+ambient namespace instead. The wait container counts only as the webhook
+writes it: an image of the control plane's proxy image repository (any tag
+or digest, so running pods stay ambient when the control plane moves to a
+new proxy image), the image's own command, exactly the argument
+`ambient-wait` and no `restartPolicy: Always`. A pod with a
+`plexus-ambient-wait` container that does anything else is an ordinary pod.
 
 The node proxy (`plexus-proxy node`, the DaemonSet `plexus-system/plexus-node`)
 installs the nftables table `ip plexus_mesh` on its node: TCP connections from
@@ -452,9 +457,9 @@ node. Every connection keeps the client's address, so applications, network
 policies and logs see the same addresses as without the mesh. Ambient pods are
 meshed endpoints for everyone else. They get no L7: no HTTP routes, retries,
 request rules or JWT checks; rules with request fields fail closed at the node
-proxy, as on egress tunnels. Connections from pods or the network to the
-node proxy's ports on the node's addresses are dropped; connections between
-other pods on the same port numbers pass.
+proxy, as on egress tunnels. TCP connections and UDP datagrams from pods or
+the network to the node proxy's ports on the node's addresses are dropped;
+traffic between other pods on the same port numbers passes.
 
 The table stays in place when the node proxy stops, so ambient pods' new
 connections fail instead of leaving in plaintext until it is back, and pods
@@ -579,9 +584,9 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   file system. It cannot run as another uid: the container runtime clears the
   added capabilities of a non-root process at exec, because Kubernetes sets
   no ambient capabilities. Trivy's KSV-0009 (host network) is accepted in
-  [.trivyignore](.trivyignore) for it. Trivy does not honour inline ignores
-  in Kubernetes manifests, so the entry applies to the whole repository, and
-  a test fails if any other manifest uses the host network. It checks access
+  [.trivyignore.yaml](.trivyignore.yaml) for `deploy/plexus-node.yaml`
+  only, so Trivy still flags the host network in any other file, and a test
+  fails in every `./check` if another manifest uses it. It checks access
   policies per connection; rules with request fields fail closed there.
 - Between two ambient pods of one node, the node proxy knows the client by its
   address. Its capture first drops packets that carry an ambient pod's
@@ -602,7 +607,10 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   config, so two configs never share a version in practice.
 - The control plane may update only the `plexus-sidecar-injector` webhook
   configuration, to set its caBundle. Trivy's KSV-0114 ignores `resourceNames`, so
-  the finding is accepted in [.trivyignore](.trivyignore) with an expiry date.
+  the finding is accepted in [.trivyignore.yaml](.trivyignore.yaml) for
+  `deploy/plexus-control.yaml` only, with an expiry date. Every Trivy scan of
+  `./check` reads that file with `--ignorefile`; each entry names the paths
+  it covers, and no exception applies to the whole repository.
 
 ## Develop
 
@@ -667,15 +675,6 @@ independent review, then `./flow NAME ready SHA`.
 
 Candidates for the next changes, smallest first:
 
-- **Ambient admission check**: a pod counts as ambient when it has the label
-  and an init container named `plexus-ambient-wait`. Also require that
-  container to run the proxy image with the argument `ambient-wait`, so a pod
-  cannot pass with a container of that name that does not wait. Capture
-  could also drop UDP to the node proxy's ports, where nothing listens today.
-- **Path-scoped scanner exceptions**: move the KSV-0009 and KSV-0114 entries
-  from `.trivyignore` to a `.trivyignore.yaml` with `paths`, and pass it with
-  `--ignorefile` in `./check security`, so each exception covers only its own
-  manifest.
 - **L7 for ambient pods**: a waypoint proxy, a `plexus-proxy` deployment per
   namespace or service, that node proxies send a destination's traffic to
   over mTLS, giving ambient pods HTTP routes, retries, request rules and JWT

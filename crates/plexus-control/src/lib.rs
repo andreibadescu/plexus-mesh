@@ -197,7 +197,7 @@ pub async fn run_kubernetes(
 
     tokio::select! {
         r = run_servers(state, &server_names, listeners) => r,
-        r = kube_source::run(client, settings, tx) => r,
+        r = kube_source::run(client, settings, opts.proxy_image.clone(), tx) => r,
         () = inject::serve(webhook, webhook_tls, inject_cfg) => Ok(()),
     }
 }

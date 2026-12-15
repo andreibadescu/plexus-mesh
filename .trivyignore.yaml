@@ -1,0 +1,25 @@
+# Accepted Trivy findings, read by every scan of ./check with --ignorefile.
+# Each entry names the only manifest it covers, says why and expires, which
+# forces a re-review. The same finding in any other file fails the scan.
+misconfigurations:
+  # deploy/plexus-control.yaml lets plexus-control get and update the
+  # MutatingWebhookConfiguration named plexus-sidecar-injector
+  # (resourceNames), to set the mesh CA as its caBundle, as istiod does.
+  # Trivy ignores resourceNames. Approved by the owner on 2026-12-14.
+  - id: KSV-0114
+    paths:
+      - deploy/plexus-control.yaml
+    expired_at: 2027-06-30
+    statement: plexus-control updates only the caBundle of plexus-sidecar-injector
+
+  # deploy/plexus-node.yaml runs the ambient node proxy on the host network:
+  # its nftables capture, policy route and transparent sockets work in the
+  # node's network namespace, as a CNI agent's do. Trivy 0.77.0 does not
+  # honour inline ignores in Kubernetes manifests, so the path scopes it.
+  # crates/plexus-control/tests/manifests.rs also keeps every other YAML
+  # file off the host network. Approved by the owner on 2026-12-15.
+  - id: KSV-0009
+    paths:
+      - deploy/plexus-node.yaml
+    expired_at: 2027-06-30
+    statement: the ambient node proxy captures in the node's network namespace

@@ -24,8 +24,9 @@
 
 ## 4. Docs and evidence
 
-- [ ] 4.1 README: ambient admission, UDP, scanner exceptions, roadmap and
-  Next; record evidence for every scenario below
+- [ ] 4.1 README: ambient admission, UDP, scanner exceptions, the two Next
+  items removed (the roadmap row follows the archive); record evidence for
+  every scenario below
 
 <!-- markdownlint-disable MD013 -->
 ## Evidence

@@ -915,6 +915,73 @@ transit_port() {
     [ "${out}" = "3 200 transit" ]
 }
 
+# A pod labelled ambient where the ambient webhook does not run, with a
+# plexus-ambient-wait container that runs the proxy image but exits at once
+# (`ambient-wait --help`), is not captured, while amb-local on the same node
+# is.
+fake_wait() {
+    kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fake-wait
+  namespace: outside
+  labels: { app: fake-wait, plexus.dev/dataplane: ambient }
+spec:
+  nodeName: ${cp_node}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  initContainers:
+    - name: plexus-ambient-wait
+      image: plexus-proxy:dev
+      imagePullPolicy: Never
+      args: [ambient-wait, --help]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+  containers:
+    - name: app
+      image: plexus-echo:dev
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      args: [serve, --addr, "0.0.0.0:8080", --name, fake-wait]
+YAML
+    ready=no
+    kubectl -n outside wait --for=condition=Ready pod/fake-wait --timeout=120s >/dev/null && ready=yes
+    sleep 10
+    ip=$(pod_ip outside fake-wait)
+    local_ip=$(pod_ip ambient amb-local)
+    init=$(kubectl -n outside get pod fake-wait -o jsonpath='{.status.initContainerStatuses[0].name} {.status.initContainerStatuses[0].state.terminated.exitCode}')
+    table=$(nft_table "${cp_node}")
+    fake_in=$(echo "${table}" | grep -c -w -F "${ip:-none}" || true)
+    local_in=$(echo "${table}" | grep -c -w -F "${local_ip}" || true)
+    kubectl -n outside delete pod fake-wait --wait=false >/dev/null
+    echo "  fake-wait (${ip}) on ${cp_node}: ready ${ready}, init ${init}, in the capture set: ${fake_in}; amb-local (${local_ip}) in it: ${local_in}"
+    [ "${ready}" = yes ] && [ "${init}" = "plexus-ambient-wait 0" ] && [ -n "${ip}" ] &&
+        [ "${fake_in}" -eq 0 ] && [ "${local_in}" -ge 1 ]
+}
+
+# The spoofer, not ambient, sends UDP datagrams to its node's address on the
+# node proxy's ports, where nothing listens on UDP.
+udp_node_proxy_port() {
+    cp_ip=$(kubectl get node "${cp_node}" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+    netns=$(spoofer_netns)
+    [ -n "${netns}" ] || return 1
+    dropped_before=$(rule_counter 'node proxy port')
+    docker exec "${cp_node}" nsenter --net="${netns}" bash -c \
+        "for p in 15001 15006; do for i in 1 2 3; do echo x > /dev/udp/${cp_ip}/\$p; sleep 0.2; done; done" || true
+    dropped_after=$(rule_counter 'node proxy port')
+    echo "  spoofer -> ${cp_node} (${cp_ip}) UDP 15001 and 15006, 3 datagrams each; capture's node proxy port drops: ${dropped_before:-?} -> ${dropped_after:-?}"
+    [ "$((${dropped_after:-0} - ${dropped_before:-0}))" -ge 6 ]
+}
+
 # Removes the node proxies, checks that ambient pods fail closed and that a new
 # one waits, then brings them back. Sets closed_ok and wait_ok.
 without_node_proxy() {
@@ -990,6 +1057,8 @@ check "A pod cannot connect with an ambient pod's address" ambient_spoof
 check "Spoofed packets to the node proxy's ports are dropped in kind" test "${spoof_port_ok}" = 1
 check "Pods cannot connect to the node proxy's ports in kind" node_proxy_port
 check 'Traffic to port 15001 of other pods passes ambient nodes in kind' transit_port
+check "UDP to the node proxy's ports is dropped in kind" udp_node_proxy_port
+check 'A pod whose wait container does not wait is not captured in kind' fake_wait
 without_node_proxy
 check 'Capture fails closed without the node proxy in kind' test "${closed_ok}" = 1
 check 'Ambient pods wait for their node proxy in kind' test "${wait_ok}" = 1

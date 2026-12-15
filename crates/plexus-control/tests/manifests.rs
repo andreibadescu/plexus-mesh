@@ -1,9 +1,9 @@
 //! Scenario: Only the node proxy manifest uses the host network
 //!
-//! Trivy's KSV-0009 (host network) is accepted repo-wide in `.trivyignore`
-//! for the node proxy, because Trivy does not honour inline ignores in
-//! Kubernetes manifests. This test keeps every other manifest off the host
-//! network instead.
+//! Trivy's KSV-0009 (host network) is accepted in `.trivyignore.yaml` for
+//! `deploy/plexus-node.yaml` only, so `./check security` flags the host
+//! network in any other manifest. This test keeps the same rule in every
+//! `./check`, without Trivy.
 
 use std::path::{Path, PathBuf};
 

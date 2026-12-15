@@ -7,7 +7,8 @@
 # clears added capabilities of a non-root process at exec, since Kubernetes
 # sets no ambient capabilities. The table stays when the pod stops, so ambient
 # pods fail closed until a node proxy runs again. It is the only manifest on
-# the host network (KSV-0009 in .trivyignore; a test checks that).
+# the host network (KSV-0009 accepted for this file only in .trivyignore.yaml;
+# a test checks that too).
 apiVersion: v1
 kind: ServiceAccount
 metadata:

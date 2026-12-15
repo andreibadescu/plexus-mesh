@@ -369,6 +369,36 @@ pub fn inject(pod: &Pod, cfg: &InjectConfig) -> Option<Pod> {
 /// The init container of ambient pods: it waits until the node proxy serves
 /// the pod, so the pod's containers never run uncaptured.
 pub const AMBIENT_WAIT_CONTAINER: &str = "plexus-ambient-wait";
+/// The wait container's only argument, the `plexus-proxy` subcommand.
+pub const AMBIENT_WAIT_ARG: &str = "ambient-wait";
+
+/// An image reference without its digest and tag: `host:5000/plexus-proxy`
+/// for `host:5000/plexus-proxy:0.1@sha256:...`.
+fn image_repository(image: &str) -> &str {
+    let name = image.split('@').next().unwrap_or(image);
+    match name.rfind(':') {
+        Some(i) if !name[i..].contains('/') => &name[..i],
+        _ => name,
+    }
+}
+
+/// A wait container that waits: named `plexus-ambient-wait`, an image of
+/// `proxy_image`'s repository (any tag or digest, so running pods stay
+/// ambient when the control plane moves to a new proxy image), the image's
+/// own command, exactly the argument `ambient-wait` (`ambient-wait --help`
+/// exits at once) and not restartable (a restartable init container counts
+/// as started as soon as it runs, so the next containers would not wait).
+pub fn is_ambient_wait(c: &Container, proxy_image: &str) -> bool {
+    let repository = image_repository(proxy_image);
+    c.name == AMBIENT_WAIT_CONTAINER
+        && !repository.is_empty()
+        && c.image
+            .as_deref()
+            .is_some_and(|i| image_repository(i) == repository)
+        && c.command.as_ref().is_none_or(Vec::is_empty)
+        && c.args.as_deref().is_some_and(|a| a == [AMBIENT_WAIT_ARG])
+        && c.restart_policy.as_deref() != Some("Always")
+}
 
 /// Make a pod of an ambient namespace ambient: label it and add the wait
 /// container first. `None` for pods opted out, on the host network, with a
@@ -394,7 +424,7 @@ pub fn inject_ambient(pod: &Pod, cfg: &InjectConfig) -> Option<Pod> {
         name: AMBIENT_WAIT_CONTAINER.into(),
         image: Some(cfg.proxy_image.clone()),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
-        args: Some(vec!["ambient-wait".into()]),
+        args: Some(vec![AMBIENT_WAIT_ARG.into()]),
         security_context: Some(SecurityContext {
             run_as_user: Some(PROXY_UID),
             run_as_group: Some(PROXY_UID),
@@ -772,6 +802,10 @@ mod tests {
         );
         let wait = &inits[0];
         assert_eq!(wait.args.as_deref().unwrap(), ["ambient-wait"]);
+        assert!(
+            is_ambient_wait(wait, &cfg().proxy_image),
+            "the control plane counts the wait container the webhook adds"
+        );
         assert_eq!(wait.image.as_deref(), Some("plexus-proxy:dev"));
         let sc = wait.security_context.as_ref().unwrap();
         assert_eq!(sc.run_as_non_root, Some(true));
@@ -818,5 +852,23 @@ mod tests {
         assert!(inject_ambient(&host, &cfg()).is_none());
         let sidecar = inject(&pod(&[]), &cfg()).unwrap();
         assert!(inject_ambient(&sidecar, &cfg()).is_none());
+    }
+
+    #[test]
+    fn image_repositories_drop_the_tag_and_digest() {
+        for (image, repository) in [
+            ("plexus-proxy", "plexus-proxy"),
+            ("plexus-proxy:dev", "plexus-proxy"),
+            ("ghcr.io/a/plexus-proxy:0.1.0", "ghcr.io/a/plexus-proxy"),
+            ("ghcr.io/a/plexus-proxy@sha256:ab", "ghcr.io/a/plexus-proxy"),
+            (
+                "ghcr.io/a/plexus-proxy:0.1@sha256:ab",
+                "ghcr.io/a/plexus-proxy",
+            ),
+            ("host:5000/plexus-proxy", "host:5000/plexus-proxy"),
+            ("host:5000/plexus-proxy:dev", "host:5000/plexus-proxy"),
+        ] {
+            assert_eq!(image_repository(image), repository, "{image}");
+        }
     }
 }

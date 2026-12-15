@@ -37,9 +37,11 @@ impl NodeCapture {
     /// `nft -f` input that replaces the table in one transaction: packets
     /// claiming an ambient pod's address from anywhere but its interface are
     /// dropped first, packets of the node proxy's connected sockets go to it,
-    /// connections to its listener ports on the node's addresses are
-    /// dropped, the node's own addresses are left alone, then connections
-    /// from and to ambient pods go to the outbound and inbound listeners.
+    /// TCP connections and UDP packets to its listener ports on the node's
+    /// addresses are dropped, the node's own addresses are left alone, then
+    /// TCP connections from and to ambient pods go to the outbound and
+    /// inbound listeners. Nothing listens on UDP there; the drop keeps a
+    /// later UDP listener closed to pods and the network.
     /// `socket wildcard 0` keeps the socket rule off the listeners, which
     /// are bound to `0.0.0.0` and would match any packet to their ports.
     /// When no node proxy listens, `tproxy` does not match and the next rule
@@ -71,7 +73,7 @@ impl NodeCapture {
              \t\ttype filter hook prerouting priority dstnat + 10; policy accept;\n\
              \t\tip saddr @ambient fib saddr . iif oif missing counter drop comment \"spoofed ambient source\"\n\
              \t\tmeta l4proto tcp socket transparent 1 socket wildcard 0 {to_proxy} accept\n\
-             \t\tmeta l4proto tcp fib daddr type local tcp dport {{ {out}, {inb} }} counter drop comment \"node proxy port\"\n\
+             \t\tmeta l4proto {{ tcp, udp }} fib daddr type local th dport {{ {out}, {inb} }} counter drop comment \"node proxy port\"\n\
              \t\tmeta l4proto tcp fib daddr type local accept\n\
              \t\tmeta l4proto tcp ip saddr @ambient tproxy to :{out} {to_proxy} accept\n\
              \t\tmeta l4proto tcp ip saddr @ambient counter drop comment \"no outbound listener\"\n\
@@ -192,7 +194,7 @@ mod tests {
                 "type filter hook prerouting priority dstnat + 10; policy accept;",
                 "ip saddr @ambient fib saddr . iif oif missing counter drop comment \"spoofed ambient source\"",
                 "meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set meta mark | 0x00100000 accept",
-                "meta l4proto tcp fib daddr type local tcp dport { 15001, 15006 } counter drop comment \"node proxy port\"",
+                "meta l4proto { tcp, udp } fib daddr type local th dport { 15001, 15006 } counter drop comment \"node proxy port\"",
                 "meta l4proto tcp fib daddr type local accept",
                 "meta l4proto tcp ip saddr @ambient tproxy to :15001 meta mark set meta mark | 0x00100000 accept",
                 "meta l4proto tcp ip saddr @ambient counter drop comment \"no outbound listener\"",
@@ -233,5 +235,35 @@ mod tests {
             .iter()
             .position(|l| *l == "meta l4proto tcp fib daddr type local accept");
         assert!(port.is_some() && port < local, "{chain:?}");
+    }
+
+    /// Scenario: The capture drops UDP to the node proxy's ports
+    #[test]
+    fn the_capture_drops_udp_to_the_node_proxy_ports() {
+        let rules = NodeCapture::default().rules(&["10.244.1.5".parse().unwrap()]);
+        let chain: Vec<&str> = rules
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| !l.starts_with("type filter hook prerouting"))
+            .skip(1)
+            .take_while(|l| *l != "}")
+            .collect();
+        let port: Vec<usize> = (0..chain.len())
+            .filter(|&i| chain[i].contains("node proxy port"))
+            .collect();
+        assert_eq!(port.len(), 1, "{chain:?}");
+        let rule = chain[port[0]];
+        assert!(
+            rule.starts_with("meta l4proto { tcp, udp } fib daddr type local th dport { 15001, 15006 } counter drop"),
+            "{rule}"
+        );
+        let accept = chain
+            .iter()
+            .position(|l| l.contains("fib daddr type local accept"));
+        assert!(accept.is_some_and(|a| port[0] < a), "{chain:?}");
+        // Only the spoofed-source drop and the TCP socket rule come first.
+        assert!(chain[..port[0]].iter().all(|l| {
+            l.contains("spoofed ambient source") || l.starts_with("meta l4proto tcp socket")
+        }));
     }
 }
