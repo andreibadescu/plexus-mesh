@@ -661,6 +661,31 @@ independent review, then `./flow NAME ready SHA`.
 | Egress gateway (done) | `ExternalService`, `EGRESS` gateway listeners, host conditions, registry-only outbound policy, gateway request timeout |
 | Efficiency (done) | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
 | Ambient (done) | Node-level L4 proxy for pods without a sidecar on plexus CNI nodes: the node proxy and its control plane side ([ambient-node-proxy](openspec/changes/archive/2026-12-15-ambient-node-proxy/proposal.md)), capture, the DaemonSet, ambient pods in Kubernetes and the kind check on plexus ([ambient-capture](openspec/changes/archive/2026-12-15-ambient-capture/proposal.md)) |
+| Ambient hardening (done) | Spoofed sources dropped before every other capture rule, the node proxy's ports closed to pods and the network, ambient only with the wait container and IPv4 addresses, host network for the node proxy only ([harden-ambient](openspec/changes/archive/2026-12-15-harden-ambient/proposal.md)) |
+
+### Next
+
+Candidates for the next changes, smallest first:
+
+- **Ambient admission check**: a pod counts as ambient when it has the label
+  and an init container named `plexus-ambient-wait`. Also require that
+  container to run the proxy image with the argument `ambient-wait`, so a pod
+  cannot pass with a container of that name that does not wait. Capture
+  could also drop UDP to the node proxy's ports, where nothing listens today.
+- **Path-scoped scanner exceptions**: move the KSV-0009 and KSV-0114 entries
+  from `.trivyignore` to a `.trivyignore.yaml` with `paths`, and pass it with
+  `--ignorefile` in `./check security`, so each exception covers only its own
+  manifest.
+- **L7 for ambient pods**: a waypoint proxy, a `plexus-proxy` deployment per
+  namespace or service, that node proxies send a destination's traffic to
+  over mTLS, giving ambient pods HTTP routes, retries, request rules and JWT
+  checks.
+- **Release v0.1**: tag a verified SHA and publish multi-arch images of the
+  proxy, control plane and echo server, signed with an SBOM and provenance,
+  with manifests that pin the image digests.
+- **Multi-cluster**: one root of trust across clusters, endpoints of remote
+  clusters' services in PXDS and an east-west gateway that carries mTLS
+  between them.
 
 ## License
 
