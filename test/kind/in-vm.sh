@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs inside the disposable VM: kind cluster, plexus-mesh, demo workloads, checks.
-# Expects images.tar, crds.yaml, plexus-control.yaml, plexus-ingress.yaml and
-# demo.yaml next to it.
+# Expects images.tar, crds.yaml, plexus-control.yaml, plexus-ingress.yaml,
+# plexus-egress.yaml and demo.yaml next to it.
 set -eu
 cd "$(dirname "$0")"
 
@@ -45,7 +45,7 @@ kubectl apply -f crds.yaml
 kubectl wait --for condition=established --timeout=60s \
     crd/trafficroutes.mesh.plexus.dev crd/destinationpolicies.mesh.plexus.dev \
     crd/accesspolicies.mesh.plexus.dev crd/mtlspolicies.mesh.plexus.dev crd/jwtpolicies.mesh.plexus.dev \
-    crd/gateways.mesh.plexus.dev
+    crd/gateways.mesh.plexus.dev crd/externalservices.mesh.plexus.dev
 sed 's/value: permissive/value: strict/' plexus-control.yaml | kubectl apply -f -
 kubectl -n plexus-system rollout status deploy/plexus-control --timeout=180s
 i=0
@@ -87,6 +87,25 @@ kubectl -n plexus-ingress rollout status deploy/plexus-ingress --timeout=180s
 node_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' plexus-control-plane)
 http_port=$(kubectl -n plexus-ingress get svc plexus-ingress -o jsonpath='{.spec.ports[?(@.name=="http")].nodePort}')
 https_port=$(kubectl -n plexus-ingress get svc plexus-ingress -o jsonpath='{.spec.ports[?(@.name=="https")].nodePort}')
+
+# Egress gateway, and servers outside the cluster on the kind Docker network:
+# HTTP on 8080 and, sharing the address, TLS on 8443 with a certificate for
+# api.example.com.
+kubectl apply -f plexus-egress.yaml
+kubectl -n plexus-egress rollout status deploy/plexus-egress --timeout=180s
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+    -subj /CN=api.example.com -addext subjectAltName=DNS:api.example.com \
+    -keyout external.key -out external.crt 2>/dev/null
+# The server runs as an unprivileged user; this key exists only in the test VM.
+chmod 0644 external.key external.crt
+docker rm -f plexus-external plexus-external-tls >/dev/null 2>&1 || true
+docker run -d --name plexus-external --network kind plexus-echo:dev \
+    serve --addr 0.0.0.0:8080 --name external >/dev/null
+docker run -d --name plexus-external-tls --network container:plexus-external \
+    -v "${PWD}/external.crt:/certs/tls.crt:ro" -v "${PWD}/external.key:/certs/tls.key:ro" \
+    plexus-echo:dev serve --addr 0.0.0.0:8443 --name external-tls \
+    --tls-cert /certs/tls.crt --tls-key /certs/tls.key >/dev/null
+external_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' plexus-external)
 kubectl get pods -A -o wide
 
 passed=0
@@ -156,8 +175,13 @@ outsider_rejected() {
 }
 
 stats() {
-    pod=$1
-    kubectl -n demo port-forward "pod/${pod}" 25000:15000 >/dev/null 2>&1 &
+    ns_stats demo "$1"
+}
+
+ns_stats() {
+    ns=$1
+    pod=$2
+    kubectl -n "${ns}" port-forward "pod/${pod}" 25000:15000 >/dev/null 2>&1 &
     pf=$!
     sleep 2
     curl -fsS http://127.0.0.1:25000/stats/prometheus || true
@@ -358,6 +382,116 @@ EOF
         [ "${closed% *}" -ge 25 ] && [ "${closed% *}" -le 40 ] && [ "${closed#* }" = 0 ]
 }
 
+# Sum of the egress gateway's plexus_external_connections_total lines that
+# contain every argument.
+egress_count() {
+    pod=$(kubectl -n plexus-egress get pod -l app=plexus-egress -o jsonpath='{.items[0].metadata.name}')
+    metrics=$(ns_stats plexus-egress "${pod}")
+    lines=$(echo "${metrics}" | grep '^plexus_external_connections_total' || true)
+    for fragment do
+        lines=$(echo "${lines}" | grep -F -- "${fragment}" || true)
+    done
+    echo "${lines}" | awk 'NF { n += $2 } END { print n + 0 }'
+}
+
+# HTTP and TLS to api.example.com through the egress gateway, which admits
+# only sa/client.
+egress_gateway() {
+    kubectl apply -f - <<EOF || return 1
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: Gateway
+metadata: { name: egress, namespace: plexus-egress }
+spec:
+  selector: { matchLabels: { app: plexus-egress } }
+  routeNamespaces: [demo]
+  listeners: [{ name: tunnels, port: 15443, protocol: EGRESS }]
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: ExternalService
+metadata: { name: api, namespace: demo }
+spec:
+  hosts: [api.example.com]
+  addresses: ["${external_ip}"]
+  ports:
+    - { name: http, port: 8080, protocol: HTTP }
+    - { name: https, port: 8443, protocol: TLS }
+  egressGateway: plexus-egress/egress
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: egress-callers, namespace: plexus-egress }
+spec:
+  selector: { matchLabels: { app: plexus-egress } }
+  rules:
+    - from: [{ principals: ["spiffe://cluster.local/ns/demo/sa/client"] }]
+      hosts: [api.example.com]
+EOF
+    client='peer_identity="spiffe://cluster.local/ns/demo/sa/client"'
+    intruder='peer_identity="spiffe://cluster.local/ns/demo/sa/intruder"'
+    # Until the sidecars have the ExternalService, requests pass through.
+    i=0
+    while :; do
+        tally demo client http://api.example.com:8080/ --connect "${external_ip}:8080" >/dev/null
+        seen=$(egress_count "${client}" 'result="ok"')
+        refused=$(tally demo intruder http://api.example.com:8080/ --connect "${external_ip}:8080")
+        [ "${seen}" -lt 1 ] || [ "${refused}" != '1 error' ] || break
+        i=$((i + 1)); [ "${i}" -lt 30 ] || return 1
+        sleep 2
+    done
+    http_dest='destination="api.example.com:8080"'
+    https_dest='destination="api.example.com:8443"'
+    before_http=$(egress_count "${client}" "${http_dest}" 'result="ok"')
+    before_https=$(egress_count "${client}" "${https_dest}" 'result="ok"')
+    before_denied=$(egress_count "${intruder}" 'result="denied"')
+    http=$(tally demo client http://api.example.com:8080/ --connect "${external_ip}:8080" --count 5)
+    ca=$(cat external.crt)
+    https=$(tally demo client https://api.example.com:8443/ --connect "${external_ip}:8443" --count 5 \
+        --ca-pem "${ca}")
+    refused=$(tally demo intruder http://api.example.com:8080/ --connect "${external_ip}:8080" --count 5)
+    tunnels_http=$(($(egress_count "${client}" "${http_dest}" 'result="ok"') - before_http))
+    tunnels_https=$(($(egress_count "${client}" "${https_dest}" 'result="ok"') - before_https))
+    denied=$(($(egress_count "${intruder}" 'result="denied"') - before_denied))
+    echo "  client HTTP: ${http}"
+    echo "  client TLS: ${https}"
+    echo "  intruder HTTP: ${refused}"
+    echo "  gateway tunnels from sa/client: ${tunnels_http} HTTP, ${tunnels_https} TLS; denied for sa/intruder: ${denied}"
+    [ "${http}" = '5 200 external' ] && [ "${https}" = '5 200 external-tls' ] &&
+        [ "${refused}" = '5 error' ] && [ "${tunnels_http}" -eq 5 ] &&
+        [ "${tunnels_https}" -eq 5 ] && [ "${denied}" -eq 5 ]
+}
+
+unregistered() {
+    tally demo client http://other.example.com:8080/ --connect "${external_ip}:8080" "$@"
+}
+
+# Restarts the control plane with the registry-only outbound policy.
+registry_only() {
+    before=$(unregistered --count 3)
+    kubectl -n plexus-system set env deploy/plexus-control PLEXUS_OUTBOUND_POLICY=registry-only >/dev/null ||
+        return 1
+    kubectl -n plexus-system rollout status deploy/plexus-control --timeout=180s >/dev/null || return 1
+    i=0
+    while :; do
+        got=$(unregistered)
+        [ "${got}" != '1 error' ] || break
+        i=$((i + 1)); [ "${i}" -lt 30 ] || return 1
+        sleep 2
+    done
+    after=$(unregistered --count 3)
+    api=$(tally demo client http://api.example.com:8080/ --connect "${external_ip}:8080" --count 3)
+    mesh=$(tally demo client http://echo.demo:8080/ --count 3)
+    ok_mesh=$(echo "${mesh}" | awk '$2 == 200 { n += $1 } END { print n + 0 }')
+    pod=$(kubectl -n demo get pod -l app=client -o jsonpath='{.items[0].metadata.name}')
+    blocked=$(stats "${pod}" | grep '^plexus_outbound_blocked_total' | awk '{ n += $2 } END { print n + 0 }')
+    echo "  unregistered host before: ${before}"
+    echo "  unregistered host after: ${after}"
+    echo "  api.example.com through the gateway: ${api}"
+    echo "  mesh service: ${ok_mesh} of 3 got 200"
+    echo "  plexus_outbound_blocked_total on ${pod}: ${blocked}"
+    [ "${before}" = '3 200 external' ] && [ "${after}" = '3 error' ] &&
+        [ "${api}" = '3 200 external' ] && [ "${ok_mesh}" -eq 3 ] && [ "${blocked}" -ge 4 ]
+}
+
 # Runs last: it replaces the echo-callers policy with request-level rules.
 request_policy() {
     issuer=https://issuer.example.com
@@ -422,11 +556,14 @@ check 'AccessPolicy refuses another meshed identity in kind' intruder_refused
 check 'Ingress gateway serves HTTP and HTTPS in kind' ingress_gateway
 check 'Gateway checks tokens in kind' gateway_tokens
 check 'Gateway limits hold in kind' gateway_limits
+check 'Egress gateway carries external traffic in kind' egress_gateway
+check 'Registry-only mesh refuses unregistered destinations in kind' registry_only
 check 'Request conditions and JWT work in kind' request_policy
 
 echo "passed=${passed} failed=${failed}"
 if [ "${failed}" -ne 0 ]; then
     kubectl -n plexus-system logs deploy/plexus-control --tail=50 || true
     kubectl -n demo logs deploy/client -c plexus-proxy --tail=50 || true
+    kubectl -n plexus-egress logs deploy/plexus-egress --tail=50 || true
     exit 1
 fi

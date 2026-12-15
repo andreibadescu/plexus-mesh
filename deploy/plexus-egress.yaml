@@ -1,0 +1,70 @@
+# plexus-mesh egress gateway. Apply deploy/crds.yaml and deploy/plexus-control.yaml
+# first. The injector configures the plexus-proxy container (annotation
+# plexus.dev/inject: gateway). A Gateway that selects app: plexus-egress with an
+# EGRESS listener on port 15443 gives it that listener, and ExternalServices that
+# name the Gateway send their traffic through it. Sidecars connect to the ready
+# gateway pods directly, so there is no Service. Allow this namespace, and only
+# it, to reach the external hosts.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: plexus-egress
+  labels:
+    plexus-injection: enabled
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: plexus-egress
+  namespace: plexus-egress
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plexus-egress
+  namespace: plexus-egress
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: plexus-egress
+  template:
+    metadata:
+      labels:
+        app: plexus-egress
+      annotations:
+        plexus.dev/inject: gateway
+    spec:
+      serviceAccountName: plexus-egress
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1337
+        runAsGroup: 1337
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: plexus-proxy
+          # Replaced with the control plane's proxy image at injection.
+          image: auto
+          args: [run]
+          ports:
+            - name: egress
+              containerPort: 15443
+            - name: plexus-health
+              containerPort: 15021
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: 15021
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
