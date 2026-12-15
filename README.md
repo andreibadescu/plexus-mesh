@@ -36,6 +36,13 @@ Label a namespace and its pods get a sidecar that gives them:
   the `REGISTRY_ONLY` outbound policy, nothing else leaves the mesh.
 - **HTTP/1.1 and HTTP/2 routing** by host, path and headers, with weighted traffic
   splitting between versions.
+- **HTTP/2 between proxies**: a sidecar or gateway sends an application's
+  HTTP/1.1 requests to a meshed pod over one multiplexed HTTP/2 connection per
+  pod, inside mTLS, and the pod's proxy hands each request to the application
+  over HTTP/1.1. Concurrent requests no longer open one connection each.
+  Proxies built before this keep HTTP/1.1 with each other and with new ones.
+  Proxies count the HTTP connections they open in
+  `plexus_upstream_connections_total` by cluster and protocol.
 - **Resilience**: retries, per-try and route timeouts, circuit breaking
   (`maxRequests`, `maxConnections`, `maxPendingRequests`) and outlier ejection.
 - **Load balancing**: round robin, least request (power of two choices) or random.
@@ -50,7 +57,9 @@ Label a namespace and its pods get a sidecar that gives them:
   only the listeners, route tables, clusters, service addresses, mesh endpoints
   and external hosts that changed, so a new endpoint resends one service's
   clusters instead of the whole mesh. A rejected config, or a reconnect from an
-  older version, is followed by a complete config. Proxies and a control plane
+  older version, is followed by a complete config. The control plane tracks the
+  last 16 responses a proxy has not answered; a rejection of an older one is
+  counted and shown, and changes nothing else. Proxies and a control plane
   built before deltas keep exchanging complete configs. The control plane counts
   `plexus_control_delta_pushes_total` and the bytes of all pushes in
   `plexus_control_push_bytes_total`.
@@ -394,11 +403,12 @@ shows the scope of each proxy as `scope`. Gateways are not scoped.
 
 A scoped sidecar still gets the clusters its routes send to, so a
 `TrafficRoute` of a service in scope can send traffic to a service outside it,
-and its own listeners keep working. Any other service outside the scope is an
-unknown destination: it passes through as plaintext, which a STRICT server
-refuses, or, with the `REGISTRY_ONLY` outbound policy, it is closed and counted
-in `plexus_outbound_blocked_total`. Adding or changing a scope reaches running
-sidecars like any other config change.
+and its own listeners keep working. It also gets the meshed pods of those
+services, so connections to their pod addresses use mTLS. Any other service
+outside the scope is an unknown destination: it passes through as plaintext,
+which a STRICT server refuses, or, with the `REGISTRY_ONLY` outbound policy, it
+is closed and counted in `plexus_outbound_blocked_total`. Adding or changing a
+scope reaches running sidecars like any other config change.
 
 ### Ports
 
@@ -456,6 +466,15 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   authority of absolute-form and HTTP/2 requests before the checks. Tokens are
   forwarded to the application unchanged.
   Key sets are inline; fetching them from a URL is not supported yet.
+- HTTP/2 between proxies is negotiated in the mTLS handshake with the ALPN
+  protocol `plexus-mesh-h2`, offered next to `plexus-mesh` only for HTTP/1.1
+  requests. The server proxy applies the same checks as for HTTP/1.1: the
+  request checks on ports checked per request, and on other ports the
+  connection's access check, repeated against the current policies for each
+  request. A policy change that refuses the peer closes the connection.
+  Requests that HTTP/2 cannot carry the same way (CONNECT, targets that are
+  not paths, a Host that is not a valid authority) use HTTP/1.1. Header lists
+  up to 408 KiB pass, as over HTTP/1.1.
 - Gateway TLS keys stay in the gateway pod: the proxy reads them from the mounted
   Secret, and neither the control plane nor PXDS sees them. The control plane
   needs no access to Secrets. The proxy re-reads the files at most every 5
@@ -550,7 +569,7 @@ independent review, then `./flow NAME ready SHA`.
 | L7 policy (done) | Path, method and header conditions, JWT authentication |
 | Ingress gateway (done) | `Gateway` listeners for HTTP and HTTPS, edge token and request checks, token hardening, connection limits |
 | Egress gateway (done) | `ExternalService`, `EGRESS` gateway listeners, host conditions, registry-only outbound policy, gateway request timeout |
-| Efficiency | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
+| Efficiency (done) | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
 | Ambient | Node-level L4 proxy integrated with the plexus CNI |
 
 ## License
