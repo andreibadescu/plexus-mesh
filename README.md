@@ -54,6 +54,9 @@ Label a namespace and its pods get a sidecar that gives them:
   built before deltas keep exchanging complete configs. The control plane counts
   `plexus_control_delta_pushes_total` and the bytes of all pushes in
   `plexus_control_push_bytes_total`.
+- **Proxy scoping** (`ProxyScope`): a sidecar can get only the services and
+  external hosts its workload calls, so its config, and the updates it
+  receives, no longer grow with the whole mesh.
 
 ```text
  clients ── HTTP or HTTPS ──► plexus-proxy gateway ── mTLS ──► sidecars
@@ -360,6 +363,43 @@ By default, captured connections to unknown destinations pass through. Set
 connections to anything that is not a service, a pod behind a service or a
 registered host and port, counting them in `plexus_outbound_blocked_total`.
 
+### Proxy scopes
+
+By default every sidecar gets every service and external host in the mesh. A
+`ProxyScope` limits the selected sidecars to the `namespace/host` entries it
+lists. The namespace is a name, `.` for the sidecar's own namespace or `*` for
+any; the host is `*`, a service name or an ExternalService host, exactly or as
+`*.suffix` (external hosts belong to the namespace of their ExternalService).
+
+```yaml
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: ProxyScope
+metadata: { name: default, namespace: plexus-system }
+spec:                       # no selector: every namespace without its own scope
+  hosts: ["./*", "plexus-system/*"]
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: ProxyScope
+metadata: { name: checkout, namespace: shop }
+spec:
+  selector: { matchLabels: { app: checkout } }
+  hosts: ["./*", "payments/api", "shop/api.payments.example"]
+```
+
+One scope applies to a sidecar, the most specific one: a scope in its
+namespace whose selector selects it, then one there without a selector, then
+one without a selector in `plexus-system`, each the first in name order.
+Scopes are not merged. Entries without a `/` are ignored. `/debug/proxies`
+shows the scope of each proxy as `scope`. Gateways are not scoped.
+
+A scoped sidecar still gets the clusters its routes send to, so a
+`TrafficRoute` of a service in scope can send traffic to a service outside it,
+and its own listeners keep working. Any other service outside the scope is an
+unknown destination: it passes through as plaintext, which a STRICT server
+refuses, or, with the `REGISTRY_ONLY` outbound policy, it is closed and counted
+in `plexus_outbound_blocked_total`. Adding or changing a scope reaches running
+sidecars like any other config change.
+
 ### Ports
 
 | Port | Where | Purpose |
@@ -449,6 +489,11 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
 - Service ports named `https` (or with `appProtocol: https`) are TCP: their
   traffic is TLS that the proxy cannot read.
 - Capture is IPv4 only.
+- A `ProxyScope` limits what a sidecar's config holds, not who may call a
+  service: with `ALLOW_ANY`, a workload's traffic to a service outside its
+  scope still leaves as pass-through. Use `AccessPolicy` to refuse callers.
+- Config versions are the first 128 bits of the SHA-256 digest of the encoded
+  config, so two configs never share a version in practice.
 - The control plane may update only the `plexus-sidecar-injector` webhook
   configuration, to set its caBundle. Trivy's KSV-0114 ignores `resourceNames`, so
   the finding is accepted in [.trivyignore](.trivyignore) with an expiry date.

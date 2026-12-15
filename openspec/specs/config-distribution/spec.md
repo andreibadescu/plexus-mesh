@@ -2,9 +2,10 @@
 
 ## Purpose
 
-How plexus-control delivers configuration to proxies over PXDS: complete per-proxy
-configs, sent whole or as deltas on the version a proxy applied, atomic apply with
-ACK/NACK, resilience to control plane outages and authenticated streams.
+How plexus-control delivers configuration to proxies over PXDS: per-proxy configs,
+scoped to what a sidecar calls and sent whole or as deltas on the version a proxy
+applied, atomic apply with ACK/NACK, resilience to control plane outages and
+authenticated streams.
 
 ## Requirements
 
