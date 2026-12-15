@@ -20,14 +20,14 @@
 
 ## 4. Proxy
 
-- [ ] 4.1 Gateway listeners with TLS credentials from the certificate directory,
+- [x] 4.1 Gateway listeners with TLS credentials from the certificate directory,
   reload, and rejection while they are missing
-- [ ] 4.2 Request checks and forwarded headers at gateways, sharing the inbound
+- [x] 4.2 Request checks and forwarded headers at gateways, sharing the inbound
   per-request check
 
 ## 5. Verification and delivery
 
-- [ ] 5.1 Integration tests for every gateway and token scenario
+- [x] 5.1 Integration tests for every gateway and token scenario
 - [ ] 5.2 `deploy/plexus-ingress.yaml` and kind checks for the ingress gateway
 - [ ] 5.3 README gateway section, security notes and roadmap; record evidence for
   every scenario below

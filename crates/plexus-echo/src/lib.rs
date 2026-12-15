@@ -4,7 +4,8 @@
 //! `x-echo-delay-ms`, `x-echo-status` and `x-echo-fail-first: <key>` (503 on
 //! the first request carrying that key, then 200) and `x-echo-expect-host: <host>`
 //! (400 unless the Host header is exactly that). Replies carry the request
-//! path and query in `x-echo-path`.
+//! path and query in `x-echo-path`, and the request's `x-forwarded-for` and
+//! `x-forwarded-proto` in `x-echo-forwarded-for` and `x-echo-forwarded-proto`.
 
 pub mod jwt;
 
@@ -85,6 +86,13 @@ async fn respond(
     {
         status = 400;
     }
+    let forwarded: Vec<(&str, http::HeaderValue)> = [
+        ("x-forwarded-for", "x-echo-forwarded-for"),
+        ("x-forwarded-proto", "x-echo-forwarded-proto"),
+    ]
+    .into_iter()
+    .filter_map(|(from, to)| Some((to, req.headers().get(from)?.clone())))
+    .collect();
     let version = format!("{:?}", req.version());
     let path = req
         .uri()
@@ -103,6 +111,9 @@ async fn respond(
     }
     if let Ok(v) = path.parse() {
         h.insert("x-echo-path", v);
+    }
+    for (name, value) in forwarded {
+        h.insert(name, value);
     }
     resp
 }
