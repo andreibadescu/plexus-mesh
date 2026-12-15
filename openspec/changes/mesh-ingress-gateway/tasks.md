@@ -9,9 +9,9 @@
 
 ## 2. Token hardening
 
-- [ ] 2.1 `plexus-identity::jwt`: required expiry, `iat` check and tokens without
+- [x] 2.1 `plexus-identity::jwt`: required expiry, `iat` check and tokens without
   a subject; unit tests
-- [ ] 2.2 Request principal patterns resolved against the trusted issuers; unit tests
+- [x] 2.2 Request principal patterns resolved against the trusted issuers; unit tests
 
 ## 3. Control plane
 

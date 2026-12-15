@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Longest token accepted, in bytes.
 pub const MAX_TOKEN_LEN: usize = 16 * 1024;
-/// Clock skew allowed for `exp` and `nbf`, in seconds.
+/// Clock skew allowed for `exp`, `nbf` and `iat`, in seconds.
 pub const CLOCK_SKEW_SECS: f64 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -195,6 +195,8 @@ fn parse_key(raw: RawJwk) -> Result<Option<Jwk>, String> {
 pub struct Issuer {
     pub issuer: String,
     pub audiences: Vec<String>,
+    /// Accept tokens without `exp`, which then never expire.
+    pub allow_missing_expiry: bool,
     keys: Vec<Jwk>,
 }
 
@@ -211,11 +213,13 @@ impl Serialize for Issuer {
         struct Summary<'a> {
             issuer: &'a str,
             audiences: &'a [String],
+            allow_missing_expiry: bool,
             keys: Vec<KeySummary<'a>>,
         }
         Summary {
             issuer: &self.issuer,
             audiences: &self.audiences,
+            allow_missing_expiry: self.allow_missing_expiry,
             keys: self
                 .keys
                 .iter()
@@ -233,6 +237,7 @@ impl Serialize for Issuer {
 impl Issuer {
     /// Parse the issuer's JSON Web Key Set. Keys for other uses or unsupported
     /// types are skipped; a malformed key or a set without usable keys is an error.
+    /// Tokens must carry `exp` unless `allow_missing_expiry` is set afterwards.
     pub fn new(issuer: &str, audiences: &[String], jwks: &str) -> Result<Self, String> {
         if issuer.is_empty() {
             return Err("empty issuer".into());
@@ -252,6 +257,7 @@ impl Issuer {
         Ok(Self {
             issuer: issuer.to_owned(),
             audiences: audiences.to_vec(),
+            allow_missing_expiry: false,
             keys,
         })
     }
@@ -271,6 +277,8 @@ pub enum JwtError {
     Signature,
     #[error("token has expired")]
     Expired,
+    #[error("token has no expiry")]
+    MissingExpiry,
     #[error("token is not valid yet")]
     NotYetValid,
     #[error("audience is not accepted")]
@@ -281,14 +289,9 @@ pub enum JwtError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub issuer: String,
-    pub subject: String,
-}
-
-impl Verified {
-    /// `<iss>/<sub>`, matched by `requestPrincipals`.
-    pub fn principal(&self) -> String {
-        format!("{}/{}", self.issuer, self.subject)
-    }
+    /// The `sub` claim; `None` when it is missing or empty, so the token carries
+    /// no request principal.
+    pub subject: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -358,11 +361,16 @@ pub fn verify(issuers: &[Issuer], token: &str, now: u64) -> Result<Verified, Jwt
                 .ok_or(JwtError::Malformed("time claim is not a number")),
         }
     };
-    if time("exp")?.is_some_and(|exp| now > exp + CLOCK_SKEW_SECS) {
-        return Err(JwtError::Expired);
+    match time("exp")? {
+        None if !issuer.allow_missing_expiry => return Err(JwtError::MissingExpiry),
+        Some(exp) if now > exp + CLOCK_SKEW_SECS => return Err(JwtError::Expired),
+        _ => {}
     }
-    if time("nbf")?.is_some_and(|nbf| now + CLOCK_SKEW_SECS < nbf) {
-        return Err(JwtError::NotYetValid);
+    // A token issued in the future is not valid yet, whatever its `nbf`.
+    for claim in ["nbf", "iat"] {
+        if time(claim)?.is_some_and(|t| now + CLOCK_SKEW_SECS < t) {
+            return Err(JwtError::NotYetValid);
+        }
     }
     if !issuer.audiences.is_empty() {
         let accepted = |a: &serde_json::Value| {
@@ -379,11 +387,13 @@ pub fn verify(issuers: &[Issuer], token: &str, now: u64) -> Result<Verified, Jwt
         }
     }
     let subject = match claims.get("sub") {
-        None => String::new(),
-        Some(v) => v
-            .as_str()
-            .ok_or(JwtError::Malformed("sub is not a string"))?
-            .to_owned(),
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or(JwtError::Malformed("sub is not a string"))?,
+        )
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned),
     };
     Ok(Verified {
         issuer: iss.to_owned(),
@@ -461,7 +471,8 @@ mod tests {
     #[test]
     fn rfc_examples_verify() {
         let v = verify(&[issuer(RSA_JWKS)], &RS256_TOKEN_PARTS.join("."), THEN).unwrap();
-        assert_eq!(v.principal(), "joe/");
+        assert_eq!(v.issuer, "joe");
+        assert_eq!(v.subject, None, "the examples have no sub");
         verify(&[issuer(EC_JWKS)], &ES256_TOKEN_PARTS.join("."), THEN).unwrap();
         assert_eq!(
             verify(&[issuer(EC_JWKS)], &RS256_TOKEN_PARTS.join("."), THEN),
@@ -517,8 +528,11 @@ mod tests {
         let now = 1_500_000_000;
         let ok = key.sign(&header, &claims(serde_json::json!({})));
         assert_eq!(
-            verify(&[iss()], &ok, now).unwrap().principal(),
-            "https://issuer.example.com/alice"
+            verify(&[iss()], &ok, now).unwrap(),
+            Verified {
+                issuer: "https://issuer.example.com".into(),
+                subject: Some("alice".into())
+            }
         );
         assert_eq!(
             verify(
@@ -584,6 +598,71 @@ mod tests {
         assert_eq!(verify(&[iss()], &hmac, now), Err(JwtError::Algorithm));
         assert!(verify(&[iss()], "a.b", now).is_err());
         assert!(verify(&[iss()], &"a".repeat(MAX_TOKEN_LEN + 1), now).is_err());
+    }
+
+    /// Scenario: Tokens without an expiry or issued in the future are refused
+    #[test]
+    fn expiry_issue_time_and_subject_are_checked() {
+        let key = TestKey::new("k1");
+        let mut iss = Issuer::new("https://issuer.example.com", &[], &key.jwks).unwrap();
+        let header = serde_json::json!({ "alg": "ES256", "kid": "k1" });
+        let now = 1_500_000_000u64;
+        let sign = |claims: serde_json::Value| key.sign(&header, &claims);
+        let no_exp = sign(serde_json::json!({ "iss": "https://issuer.example.com", "sub": "svc" }));
+        assert_eq!(
+            verify(std::slice::from_ref(&iss), &no_exp, now),
+            Err(JwtError::MissingExpiry)
+        );
+        let future_iat = sign(serde_json::json!({
+            "iss": "https://issuer.example.com", "sub": "a", "exp": now + 600, "iat": now + 120
+        }));
+        assert_eq!(
+            verify(std::slice::from_ref(&iss), &future_iat, now),
+            Err(JwtError::NotYetValid)
+        );
+        let skewed_iat = sign(serde_json::json!({
+            "iss": "https://issuer.example.com", "sub": "a", "exp": now + 600, "iat": now + 30
+        }));
+        assert!(
+            verify(std::slice::from_ref(&iss), &skewed_iat, now).is_ok(),
+            "iat within the clock skew"
+        );
+        iss.allow_missing_expiry = true;
+        assert_eq!(
+            verify(std::slice::from_ref(&iss), &no_exp, now)
+                .unwrap()
+                .subject
+                .as_deref(),
+            Some("svc")
+        );
+        assert_eq!(
+            verify(std::slice::from_ref(&iss), &future_iat, now),
+            Err(JwtError::NotYetValid),
+            "allowing a missing expiry does not skip iat"
+        );
+        let iat_text = sign(serde_json::json!({
+            "iss": "https://issuer.example.com", "exp": now + 600, "iat": "now"
+        }));
+        assert!(matches!(
+            verify(std::slice::from_ref(&iss), &iat_text, now),
+            Err(JwtError::Malformed(_))
+        ));
+    }
+
+    /// Scenario: Tokens without a subject carry no request principal
+    #[test]
+    fn tokens_without_a_subject_have_none() {
+        let key = TestKey::new("k1");
+        let iss = Issuer::new("https://issuer.example.com", &[], &key.jwks).unwrap();
+        let header = serde_json::json!({ "alg": "ES256", "kid": "k1" });
+        let now = 1_500_000_000u64;
+        for claims in [
+            serde_json::json!({ "iss": "https://issuer.example.com", "exp": now + 60 }),
+            serde_json::json!({ "iss": "https://issuer.example.com", "exp": now + 60, "sub": "" }),
+        ] {
+            let v = verify(std::slice::from_ref(&iss), &key.sign(&header, &claims), now).unwrap();
+            assert_eq!(v.subject, None, "{claims}");
+        }
     }
 
     #[test]

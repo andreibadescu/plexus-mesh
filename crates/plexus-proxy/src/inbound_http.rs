@@ -360,7 +360,7 @@ async fn check_and_forward(
         return local_reply(StatusCode::BAD_REQUEST, "invalid request path");
     };
 
-    let mut principal = None;
+    let mut verified = None;
     if !inbound.jwt_issuers.is_empty() {
         let mut values = req.headers().get_all(AUTHORIZATION).iter();
         match (values.next(), values.next()) {
@@ -378,7 +378,7 @@ async fn check_and_forward(
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
                     match plexus_identity::jwt::verify(&inbound.jwt_issuers, token, now) {
-                        Ok(v) => principal = Some(v.principal()),
+                        Ok(v) => verified = Some(v),
                         Err(e) => return reject_token(state, ctx, &e.to_string()),
                     }
                 }
@@ -390,7 +390,12 @@ async fn check_and_forward(
         method: req.method().as_str(),
         path: &path,
         headers: req.headers(),
-        principal: principal.as_deref(),
+        principal: verified.as_ref().and_then(|v| {
+            Some(crate::authz::RequestPrincipal {
+                issuer: &v.issuer,
+                subject: v.subject.as_deref()?,
+            })
+        }),
     };
     if let Err(reason) = authorize(
         &inbound.access_policies,

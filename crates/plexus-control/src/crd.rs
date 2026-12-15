@@ -292,6 +292,9 @@ pub struct JwtIssuer {
     pub audiences: Vec<String>,
     /// The issuer's public keys as a JSON Web Key Set.
     pub jwks: String,
+    /// Accept tokens without `exp`, which then never expire. By default they are refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_missing_expiry: bool,
 }
 
 /// Every CRD manifest, as written to `deploy/crds.yaml`.

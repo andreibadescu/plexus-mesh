@@ -356,6 +356,7 @@ pub fn jwt_issuers_for(
                     issuer: i.issuer.clone(),
                     audiences: i.audiences.clone(),
                     jwks: i.jwks.clone(),
+                    allow_missing_expiry: i.allow_missing_expiry,
                 });
             }
         }
@@ -796,7 +797,7 @@ jwtPolicies:
     spec:
       issuers:
         - {{ issuer: https://users.example.com, jwks: '{JWKS}' }}
-        - {{ issuer: https://ops.example.com, jwks: '{JWKS}' }}
+        - {{ issuer: https://ops.example.com, jwks: '{JWKS}', allowMissingExpiry: true }}
   - name: web-only
     namespace: shop
     spec: {{ selector: {{ matchLabels: {{ app: web }} }}, issuers: [{{ issuer: https://web.example.com, jwks: '{JWKS}' }}] }}
@@ -843,6 +844,12 @@ proxies:
             ],
             "namespace policies before root ones, first issuer wins, broken key set dropped"
         );
+        let allow_missing: Vec<bool> = api
+            .jwt_issuers
+            .iter()
+            .map(|i| i.allow_missing_expiry)
+            .collect();
+        assert_eq!(allow_missing, [false, true]);
         let rule = &api.access_policies[0].rules[0];
         assert_eq!(rule.methods, ["GET"]);
         assert_eq!(rule.paths, ["/public/*"]);
@@ -861,8 +868,24 @@ proxies:
         assert!(spoofed.http_ports.is_empty(), "ports need the bound pod");
         let local = proxy_config(&m, &node("local", "shop")).inbound.unwrap();
         assert_eq!(local.http_ports, [9001]);
-        plexus_proxy::config::Config::try_from(proxy_config(&m, &node("api-1.shop", "shop")))
-            .unwrap();
+        let cfg =
+            plexus_proxy::config::Config::try_from(proxy_config(&m, &node("api-1.shop", "shop")))
+                .unwrap();
+        let allow_missing: Vec<bool> = cfg
+            .inbound
+            .jwt_issuers
+            .iter()
+            .map(|i| i.allow_missing_expiry)
+            .collect();
+        assert_eq!(allow_missing, [false, true], "the proxy keeps the option");
+        assert_eq!(
+            cfg.inbound.access_policies[0].rules[0].from[0].request_principals,
+            [plexus_proxy::authz::PrincipalPattern::Issuer {
+                issuer: "https://users.example.com".into(),
+                subject: "*".into()
+            }],
+            "patterns are resolved against the trusted issuers"
+        );
     }
 
     fn mesh() -> Mesh {

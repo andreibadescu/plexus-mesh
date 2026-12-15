@@ -113,7 +113,7 @@ impl AccessRuleCfg {
 pub struct AccessSourceCfg {
     pub principals: Vec<String>,
     pub namespaces: Vec<String>,
-    pub request_principals: Vec<String>,
+    pub request_principals: Vec<crate::authz::PrincipalPattern>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -357,32 +357,42 @@ impl TryFrom<pb::ProxyConfig> for Config {
 
         let inbound = match pc.inbound {
             None => InboundCfg::default(),
-            Some(i) => InboundCfg {
-                mtls_mode: if i.mtls_mode() == pb::MtlsMode::Strict {
-                    MtlsMode::Strict
-                } else {
-                    MtlsMode::Permissive
-                },
-                access_policies: i
-                    .access_policies
-                    .into_iter()
-                    .map(convert_access_policy)
-                    .collect::<Result<_, _>>()?,
-                http_ports: i
-                    .http_ports
-                    .iter()
-                    .map(|&p| port("inbound HTTP ports", p))
-                    .collect::<Result<_, _>>()?,
-                jwt_issuers: i
+            Some(i) => {
+                let jwt_issuers: Vec<plexus_identity::jwt::Issuer> = i
                     .jwt_issuers
                     .iter()
                     .map(|j| {
-                        plexus_identity::jwt::Issuer::new(&j.issuer, &j.audiences, &j.jwks)
-                            .map_err(|e| ConfigError(format!("JWT issuer {:?}: {e}", j.issuer)))
+                        let mut issuer =
+                            plexus_identity::jwt::Issuer::new(&j.issuer, &j.audiences, &j.jwks)
+                                .map_err(|e| {
+                                    ConfigError(format!("JWT issuer {:?}: {e}", j.issuer))
+                                })?;
+                        issuer.allow_missing_expiry = j.allow_missing_expiry;
+                        Ok(issuer)
                     })
-                    .collect::<Result<_, _>>()?,
-                trust_domain: i.trust_domain,
-            },
+                    .collect::<Result<_, ConfigError>>()?;
+                let issuer_names: Vec<&str> =
+                    jwt_issuers.iter().map(|j| j.issuer.as_str()).collect();
+                InboundCfg {
+                    mtls_mode: if i.mtls_mode() == pb::MtlsMode::Strict {
+                        MtlsMode::Strict
+                    } else {
+                        MtlsMode::Permissive
+                    },
+                    access_policies: i
+                        .access_policies
+                        .into_iter()
+                        .map(|p| convert_access_policy(p, &issuer_names))
+                        .collect::<Result<_, _>>()?,
+                    http_ports: i
+                        .http_ports
+                        .iter()
+                        .map(|&p| port("inbound HTTP ports", p))
+                        .collect::<Result<_, _>>()?,
+                    trust_domain: i.trust_domain,
+                    jwt_issuers,
+                }
+            }
         };
 
         Ok(Self {
@@ -396,7 +406,12 @@ impl TryFrom<pb::ProxyConfig> for Config {
     }
 }
 
-fn convert_access_policy(p: pb::AccessPolicy) -> Result<AccessPolicyCfg, ConfigError> {
+/// `issuers` are the workload's trusted JWT issuers, which `requestPrincipals`
+/// patterns are resolved against.
+fn convert_access_policy(
+    p: pb::AccessPolicy,
+    issuers: &[&str],
+) -> Result<AccessPolicyCfg, ConfigError> {
     let deny = match p.action() {
         pb::AccessAction::Allow => false,
         pb::AccessAction::Deny => true,
@@ -420,7 +435,13 @@ fn convert_access_policy(p: pb::AccessPolicy) -> Result<AccessPolicyCfg, ConfigE
                     .map(|s| AccessSourceCfg {
                         principals: s.principals,
                         namespaces: s.namespaces,
-                        request_principals: s.request_principals,
+                        request_principals: s
+                            .request_principals
+                            .iter()
+                            .map(|r| {
+                                crate::authz::PrincipalPattern::resolve(r, issuers.iter().copied())
+                            })
+                            .collect(),
                     })
                     .collect(),
                 methods: r.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),

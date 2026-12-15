@@ -3,8 +3,16 @@
 
 use http::HeaderMap;
 use plexus_identity::SpiffeId;
+use serde::Serialize;
 
 use crate::config::{AccessPolicyCfg, AccessRuleCfg, AccessSourceCfg};
+
+/// The issuer and subject of a verified JWT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestPrincipal<'a> {
+    pub issuer: &'a str,
+    pub subject: &'a str,
+}
 
 /// HTTP request details for rules with request fields.
 #[derive(Debug, Clone, Copy)]
@@ -13,8 +21,57 @@ pub struct RequestAttrs<'a> {
     /// The normalized path, without the query.
     pub path: &'a str,
     pub headers: &'a HeaderMap,
-    /// `<iss>/<sub>` of a verified JWT.
-    pub principal: Option<&'a str>,
+    /// Set for a verified JWT with a subject.
+    pub principal: Option<RequestPrincipal<'a>>,
+}
+
+/// A `requestPrincipals` pattern, resolved against the workload's trusted issuers
+/// so that it names one issuer even when one issuer is a prefix of another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalPattern {
+    /// `*`: any verified token with a subject.
+    Any,
+    /// A trusted issuer, and a pattern for the subject.
+    Issuer { issuer: String, subject: String },
+    /// A pattern that names no trusted issuer, matched against `<iss>/<sub>`.
+    Joined(String),
+}
+
+impl PrincipalPattern {
+    /// A pattern that starts with a trusted issuer followed by `/` names the
+    /// longest such issuer; the rest of it matches the subject.
+    pub fn resolve<'a>(pattern: &str, issuers: impl IntoIterator<Item = &'a str>) -> Self {
+        if pattern == "*" {
+            return Self::Any;
+        }
+        issuers
+            .into_iter()
+            .filter_map(|i| {
+                let rest = pattern.strip_prefix(i)?.strip_prefix('/')?;
+                Some((i, rest))
+            })
+            .max_by_key(|(i, _)| i.len())
+            .map_or_else(
+                || Self::Joined(pattern.to_owned()),
+                |(issuer, subject)| Self::Issuer {
+                    issuer: issuer.to_owned(),
+                    subject: subject.to_owned(),
+                },
+            )
+    }
+
+    pub fn matches(&self, p: RequestPrincipal<'_>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Issuer { issuer, subject } => {
+                issuer == p.issuer && pattern_matches(subject, p.subject)
+            }
+            Self::Joined(pattern) => {
+                pattern_matches(pattern, &format!("{}/{}", p.issuer, p.subject))
+            }
+        }
+    }
 }
 
 /// Exact match, `prefix*`, `*suffix` or `*` for any value.
@@ -47,7 +104,7 @@ fn source_matches(
     let request_principal = s.request_principals.is_empty()
         || req.is_none_or(|r| {
             r.principal
-                .is_some_and(|p| any_match(&s.request_principals, p))
+                .is_some_and(|p| s.request_principals.iter().any(|x| x.matches(p)))
         });
     principal && ns && request_principal
 }
@@ -148,7 +205,7 @@ mod tests {
     fn get<'a>(
         path: &'a str,
         headers: &'a HeaderMap,
-        principal: Option<&'a str>,
+        principal: Option<RequestPrincipal<'a>>,
     ) -> RequestAttrs<'a> {
         RequestAttrs {
             method: "GET",
@@ -214,29 +271,99 @@ mod tests {
             .is_err()
         );
 
-        let by_principal = [policy(
-            false,
-            vec![AccessRuleCfg {
-                from: vec![AccessSourceCfg {
-                    request_principals: strings(&["https://issuer.example.com/alice"]),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
+        let by_principal = [principal_policy(
+            &["https://issuer.example.com/alice"],
+            &[ISSUER],
         )];
         let empty = HeaderMap::new();
-        let alice = Some("https://issuer.example.com/alice");
+        let alice = Some(token(ISSUER, "alice"));
         assert!(authorize(&by_principal, None, 80, Some(&get("/", &empty, alice))).is_ok());
         assert!(
             authorize(
                 &by_principal,
                 None,
                 80,
-                Some(&get("/", &empty, Some("https://issuer.example.com/bob")))
+                Some(&get("/", &empty, Some(token(ISSUER, "bob"))))
             )
             .is_err()
         );
         assert!(authorize(&by_principal, None, 80, Some(&get("/", &empty, None))).is_err());
+    }
+
+    const ISSUER: &str = "https://issuer.example.com";
+
+    fn token<'a>(issuer: &'a str, subject: &'a str) -> RequestPrincipal<'a> {
+        RequestPrincipal { issuer, subject }
+    }
+
+    fn principal_policy(patterns: &[&str], issuers: &[&str]) -> AccessPolicyCfg {
+        policy(
+            false,
+            vec![AccessRuleCfg {
+                from: vec![AccessSourceCfg {
+                    request_principals: patterns
+                        .iter()
+                        .map(|p| PrincipalPattern::resolve(p, issuers.iter().copied()))
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        )
+    }
+
+    /// Scenario: Request principals name one issuer
+    #[test]
+    fn request_principals_name_one_issuer() {
+        let issuers = ["https://a", "https://a/b"];
+        assert_eq!(
+            PrincipalPattern::resolve("https://a/b/admin", issuers),
+            PrincipalPattern::Issuer {
+                issuer: "https://a/b".into(),
+                subject: "admin".into()
+            }
+        );
+        let admin = [principal_policy(&["https://a/b/admin"], &issuers)];
+        let empty = HeaderMap::new();
+        let check = |policies: &[AccessPolicyCfg], p: RequestPrincipal<'_>| {
+            authorize(policies, None, 80, Some(&get("/", &empty, Some(p)))).is_ok()
+        };
+        assert!(check(&admin, token("https://a/b", "admin")));
+        assert!(
+            !check(&admin, token("https://a", "b/admin")),
+            "the same <iss>/<sub> string from the shorter issuer"
+        );
+        // A wildcard subject stays within its issuer.
+        let any_of_a = [principal_policy(&["https://a/*"], &issuers)];
+        assert!(check(&any_of_a, token("https://a", "b/admin")));
+        assert!(!check(&any_of_a, token("https://a/b", "admin")));
+        // With only the shorter issuer trusted, the pattern names it.
+        let only_a = [principal_policy(&["https://a/b/admin"], &["https://a"])];
+        assert!(check(&only_a, token("https://a", "b/admin")));
+        // Patterns that name no trusted issuer match the joined form.
+        let suffix = [principal_policy(&["*/admin"], &issuers)];
+        assert!(check(&suffix, token("https://a/b", "admin")));
+        assert!(!check(&suffix, token("https://a/b", "root")));
+    }
+
+    /// Scenario: Tokens without a subject carry no request principal
+    #[test]
+    fn tokens_without_a_subject_match_no_request_principal() {
+        let rules = [principal_policy(&[&format!("{ISSUER}/*"), "*"], &[ISSUER])];
+        let empty = HeaderMap::new();
+        assert!(
+            authorize(&rules, None, 80, Some(&get("/", &empty, None))).is_err(),
+            "no principal matches neither <iss>/* nor *"
+        );
+        assert!(
+            authorize(
+                &rules,
+                None,
+                80,
+                Some(&get("/", &empty, Some(token(ISSUER, "a"))))
+            )
+            .is_ok()
+        );
     }
 
     /// Scenario: Request fields fail closed on connections that are not checked per request
@@ -268,7 +395,7 @@ mod tests {
             true,
             vec![AccessRuleCfg {
                 from: vec![AccessSourceCfg {
-                    request_principals: strings(&["*"]),
+                    request_principals: vec![PrincipalPattern::Any],
                     ..Default::default()
                 }],
                 ..Default::default()

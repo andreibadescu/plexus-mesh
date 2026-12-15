@@ -128,6 +128,8 @@ message JwtIssuer {
   repeated string audiences = 2;
   // JSON Web Key Set with the issuer's public keys.
   string jwks = 3;
+  // Accept tokens without "exp"; by default they are refused.
+  bool allow_missing_expiry = 4;
 }
 
 enum AccessAction {
