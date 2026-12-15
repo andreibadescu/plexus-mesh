@@ -747,6 +747,93 @@ pub fn access_policies_for(
         .collect()
 }
 
+/// The ProxyScope that applies to the sidecar `node`: the first in name order
+/// in its namespace whose selector selects it, else the first there without a
+/// selector, else the first without a selector in the root namespace. Gateways
+/// have none.
+pub fn scope_for<'a>(mesh: &'a Mesh, node: &pb::Node) -> Option<&'a Named<crd::ProxyScopeSpec>> {
+    if is_gateway(mesh, node) {
+        return None;
+    }
+    let labels = workload_labels(mesh, node);
+    let in_ns = |ns: &str| {
+        let ns = ns.to_owned();
+        mesh.proxy_scopes.iter().filter(move |s| s.namespace == ns)
+    };
+    in_ns(&node.namespace)
+        .find(|s| !s.spec.selector.is_empty() && s.spec.selector.matches(&labels))
+        .or_else(|| in_ns(&node.namespace).find(|s| s.spec.selector.is_empty()))
+        .or_else(|| in_ns(&mesh.settings.root_namespace).find(|s| s.spec.selector.is_empty()))
+}
+
+/// The `namespace/host` entries of a scope as (namespace, host) pairs, with
+/// `.` replaced by `proxy_namespace` and hosts in lowercase. Invalid entries
+/// are skipped.
+fn scope_entries(
+    scope: &Named<crd::ProxyScopeSpec>,
+    proxy_namespace: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in &scope.spec.hosts {
+        match entry.split_once('/') {
+            Some((ns, host)) if !ns.is_empty() && !host.is_empty() && !host.contains('/') => {
+                let ns = if ns == "." { proxy_namespace } else { ns };
+                out.push((ns.to_owned(), host.to_ascii_lowercase()));
+            }
+            _ => {
+                tracing::warn!(scope = %format!("{}/{}", scope.namespace, scope.name), %entry, "skipping scope entry: expected namespace/host");
+            }
+        }
+    }
+    out
+}
+
+/// Whether the scope entries list `host` (a service name or an external host)
+/// in `namespace`.
+fn in_scope(entries: &[(String, String)], namespace: &str, host: &str) -> bool {
+    entries.iter().any(|(ns, pattern)| {
+        (ns == "*" || ns == namespace)
+            && (pattern == "*"
+                || pattern == host
+                || pattern.strip_prefix('*').is_some_and(|suffix| {
+                    suffix.starts_with('.') && host.len() > suffix.len() && host.ends_with(suffix)
+                }))
+    })
+}
+
+/// Clusters that the config's route tables, service addresses, listeners and
+/// external destinations name.
+fn referenced_clusters(
+    listeners: &[pb::Listener],
+    route_tables: &[pb::RouteTable],
+    outbound: &[pb::OutboundService],
+    external: &[pb::ExternalDestination],
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for t in route_tables {
+        for vh in &t.virtual_hosts {
+            for r in &vh.routes {
+                for c in r.action.iter().flat_map(|a| &a.clusters) {
+                    names.insert(c.cluster.clone());
+                }
+            }
+        }
+    }
+    for s in outbound {
+        names.insert(s.cluster.clone());
+    }
+    for l in listeners {
+        if let Some(pb::listener::Kind::Tcp(t)) = &l.kind {
+            names.insert(t.cluster.clone());
+        }
+    }
+    for e in external {
+        names.insert(e.gateway_cluster.clone());
+    }
+    names.remove("");
+    names
+}
+
 /// The complete config for the proxy described by `node`.
 pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
     let namespace = node.namespace.as_str();
@@ -765,9 +852,16 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
     }
     let names: BTreeSet<String> = clusters.keys().cloned().collect();
 
+    // `None` when no scope applies: the whole mesh.
+    let scope = scope_for(mesh, node).map(|s| scope_entries(s, namespace));
+    let wanted = |ns: &str, host: &str| scope.as_ref().is_none_or(|e| in_scope(e, ns, host));
+
     let registry = external_registry(mesh);
     let mut external_destinations = Vec::new();
-    for e in &registry {
+    for e in registry
+        .iter()
+        .filter(|e| wanted(&e.service.namespace, &e.host))
+    {
         let gateway_cluster = e.gateway.as_ref().map(|(ns, name)| {
             let c = egress_cluster(mesh, ns, name);
             let cluster = c.name.clone();
@@ -779,7 +873,11 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
 
     let mut tables: BTreeMap<u16, Vec<pb::VirtualHost>> = BTreeMap::new();
     let mut outbound = Vec::new();
-    for svc in &mesh.services {
+    for svc in mesh
+        .services
+        .iter()
+        .filter(|s| wanted(&s.namespace, &s.name))
+    {
         let fqdn = svc.fqdn(&mesh.settings.cluster_domain);
         for sp in &svc.ports {
             if sp.protocol.is_http() {
@@ -807,7 +905,11 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
     outbound.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
 
     let mut mesh_endpoints: BTreeMap<(String, u32), BTreeSet<String>> = BTreeMap::new();
-    for svc in &mesh.services {
+    for svc in mesh
+        .services
+        .iter()
+        .filter(|s| wanted(&s.namespace, &s.name))
+    {
         for e in &svc.endpoints {
             let (Some(sa), true) = (&e.service_account, e.mesh) else {
                 continue;
@@ -845,6 +947,10 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
     }
     if let Some(local) = local_proxy(mesh, node) {
         for l in &local.listeners {
+            if scope.is_some() && l.protocol.is_http() {
+                // The listener's route table, even without a service in scope.
+                tables.entry(l.service_port).or_default();
+            }
             let kind = if l.protocol.is_http() {
                 pb::listener::Kind::Http(pb::HttpListener {
                     route_table: route_table_name(l.service_port),
@@ -902,6 +1008,11 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
         let (gw_listeners, gw_tables) = gateway_config(mesh, namespace, &labels, &names, &registry);
         listeners.extend(gw_listeners);
         route_tables.extend(gw_tables);
+    }
+    if scope.is_some() {
+        let used =
+            referenced_clusters(&listeners, &route_tables, &outbound, &external_destinations);
+        clusters.retain(|name, _| used.contains(name));
     }
 
     pb::ProxyConfig {
@@ -1681,5 +1792,242 @@ proxies:
         let mut other = cfg.clone();
         other.clusters.pop();
         assert_ne!(version(&other), v);
+    }
+
+    const SCOPED: &str = r#"
+settings: { capture: true }
+services:
+  - { name: echo, namespace: demo, vip: 10.96.0.10, ports: [{ name: http, port: 8080, protocol: http }], endpoints: [{ address: 10.0.0.1, port: 9080, labels: { version: v1 }, serviceAccount: echo, mesh: true }] }
+  - { name: backup, namespace: demo, vip: 10.96.0.11, ports: [{ name: http, port: 8080, protocol: http }], endpoints: [{ address: 10.0.0.2, port: 9080, serviceAccount: backup, mesh: true }] }
+  - { name: db, namespace: data, vip: 10.96.0.12, ports: [{ name: tcp, port: 5432, protocol: tcp }], endpoints: [{ address: 10.0.0.3, serviceAccount: db, mesh: true }] }
+  - { name: web, namespace: shop, vip: 10.96.0.13, ports: [{ name: http, port: 8080, protocol: http }], endpoints: [{ address: 10.0.0.4, port: 9080, serviceAccount: web, mesh: true }] }
+routes:
+  - name: echo
+    namespace: demo
+    spec: { hosts: [echo], http: [{ matches: [{ path: { prefix: /backup } }], route: [{ host: backup }] }] }
+policies:
+  - { name: echo, namespace: demo, spec: { host: echo, subsets: [{ name: v1, labels: { version: v1 } }] } }
+externalServices:
+  - { name: api, namespace: shop, spec: { hosts: [api.example.com, pay.example.com, other.example.org], ports: [{ port: 443, protocol: TLS }], egressGateway: plexus-egress/egress } }
+  - { name: misc, namespace: team, spec: { hosts: [x.example.com], addresses: [203.0.113.7], ports: [{ port: 443, protocol: TLS }] } }
+proxyScopes:
+  - { name: client, namespace: demo, spec: { selector: { matchLabels: { app: client } }, hosts: ["./echo", "data/db"] } }
+  - { name: default, namespace: demo, spec: { hosts: ["./*"] } }
+  - { name: z-everything, namespace: demo, spec: { hosts: ["*/*"] } }
+  - { name: mesh, namespace: plexus-system, spec: { hosts: ["./web", "shop/api.example.com", "shop/*.example.org"] } }
+  - { name: bad, namespace: team, spec: { hosts: [echo, /echo, "demo/", "demo/echo/x", "data/db"] } }
+workloads:
+  - { namespace: demo, name: client-1, serviceAccount: client, labels: { app: client } }
+  - { namespace: demo, name: other-1, serviceAccount: other, labels: { app: other } }
+  - { namespace: demo, name: gw-1, serviceAccount: gw, labels: { app: gw }, address: 10.0.0.9, gateway: true }
+  - { namespace: shop, name: web-1, serviceAccount: web, labels: { app: web } }
+  - { namespace: team, name: t-1, serviceAccount: t, labels: { app: t } }
+proxies:
+  - id: local
+    namespace: team
+    listeners: [{ name: web, port: 15101, protocol: http, servicePort: 8080 }]
+"#;
+
+    fn scoped_mesh() -> Mesh {
+        let mut m: Mesh = serde_yaml::from_str(SCOPED).unwrap();
+        m.normalize();
+        m
+    }
+
+    /// Clusters, route table hosts, service addresses, mesh endpoints and
+    /// external destinations of a config.
+    fn scope_summary(cfg: &pb::ProxyConfig) -> [Vec<String>; 5] {
+        [
+            cfg.clusters.iter().map(|c| c.name.clone()).collect(),
+            cfg.route_tables
+                .iter()
+                .flat_map(|t| {
+                    t.virtual_hosts
+                        .iter()
+                        .map(move |v| format!("{} {}", t.name, v.name))
+                })
+                .collect(),
+            cfg.outbound_services
+                .iter()
+                .map(|o| format!("{}:{}", o.address, o.port))
+                .collect(),
+            cfg.mesh_endpoints
+                .iter()
+                .map(|e| format!("{}:{}", e.address, e.port))
+                .collect(),
+            cfg.external_destinations
+                .iter()
+                .map(|e| format!("{}:{} {}", e.host, e.port, e.gateway_cluster))
+                .collect(),
+        ]
+    }
+
+    /// Scenario: The most specific scope applies
+    #[test]
+    fn the_most_specific_scope_applies() {
+        let m = scoped_mesh();
+        let scope = |id: &str, ns: &str| {
+            scope_for(&m, &node(id, ns)).map(|s| format!("{}/{}", s.namespace, s.name))
+        };
+        assert_eq!(
+            scope("client-1.demo", "demo").as_deref(),
+            Some("demo/client")
+        );
+        assert_eq!(
+            scope("other-1.demo", "demo").as_deref(),
+            Some("demo/default")
+        );
+        assert_eq!(
+            scope("web-1.shop", "shop").as_deref(),
+            Some("plexus-system/mesh")
+        );
+        assert_eq!(scope("t-1.team", "team").as_deref(), Some("team/bad"));
+        assert_eq!(scope("gw-1.demo", "demo"), None, "gateways are not scoped");
+
+        // The workload scope replaces the namespace scope: echo, the cluster
+        // its route sends to, and db from another namespace.
+        let client = proxy_config(&m, &node("client-1.demo", "demo"));
+        assert_eq!(
+            scope_summary(&client),
+            [
+                vec![
+                    "outbound|5432||db.data.svc.cluster.local".to_owned(),
+                    "outbound|8080||backup.demo.svc.cluster.local".into(),
+                    "outbound|8080||echo.demo.svc.cluster.local".into(),
+                ],
+                vec!["outbound|8080 echo.demo.svc.cluster.local:8080".into()],
+                vec!["10.96.0.10:8080".into(), "10.96.0.12:5432".into()],
+                vec!["10.0.0.1:9080".into(), "10.0.0.3:5432".into()],
+                vec![],
+            ]
+        );
+        plexus_proxy::config::Config::try_from(client).unwrap();
+
+        // The namespace scope, first in name order; `.` is the proxy's namespace.
+        let other = proxy_config(&m, &node("other-1.demo", "demo"));
+        let [clusters, hosts, ..] = scope_summary(&other);
+        assert_eq!(
+            hosts,
+            [
+                "outbound|8080 backup.demo.svc.cluster.local:8080",
+                "outbound|8080 echo.demo.svc.cluster.local:8080"
+            ]
+        );
+        assert!(
+            !clusters
+                .iter()
+                .any(|c| c.contains("db.data") || c.contains("web.shop"))
+        );
+
+        // The root scope in a namespace without one: `.` is the proxy's namespace there too.
+        let web = proxy_config(&m, &node("web-1.shop", "shop"));
+        let [_, hosts, outbound, ..] = scope_summary(&web);
+        assert_eq!(hosts, ["outbound|8080 web.shop.svc.cluster.local:8080"]);
+        assert_eq!(outbound, ["10.96.0.13:8080"]);
+    }
+
+    /// Scenario: A route to a service outside the scope keeps working
+    #[test]
+    fn a_route_to_a_service_outside_the_scope_keeps_its_cluster() {
+        let m = scoped_mesh();
+        let client = proxy_config(&m, &node("client-1.demo", "demo"));
+        let echo = &client.route_tables[0].virtual_hosts[0];
+        assert_eq!(
+            first_cluster(&echo.routes[0]),
+            "outbound|8080||backup.demo.svc.cluster.local",
+            "the route still sends /backup to backup"
+        );
+        assert!(
+            client
+                .clusters
+                .iter()
+                .any(|c| c.name.contains("backup.demo"))
+        );
+        assert!(
+            !client
+                .outbound_services
+                .iter()
+                .any(|o| o.address == "10.96.0.11"),
+            "backup's service address is not sent"
+        );
+        assert!(
+            !client
+                .clusters
+                .iter()
+                .any(|c| c.name == "outbound|8080|v1|echo.demo.svc.cluster.local"),
+            "subset clusters that no route uses are not sent"
+        );
+    }
+
+    /// Scenario: Proxies without a scope and gateways get the whole mesh
+    #[test]
+    fn proxies_without_a_scope_and_gateways_get_the_whole_mesh() {
+        let m = scoped_mesh();
+        let mut unscoped = m.clone();
+        unscoped.proxy_scopes.clear();
+        let gw = node("gw-1.demo", "demo");
+        assert_eq!(proxy_config(&m, &gw), proxy_config(&unscoped, &gw));
+        let mut no_root = m.clone();
+        no_root
+            .proxy_scopes
+            .retain(|s| s.namespace != "plexus-system");
+        let web = node("web-1.shop", "shop");
+        assert_eq!(scope_for(&no_root, &web), None);
+        let whole = proxy_config(&no_root, &web);
+        assert_eq!(whole, proxy_config(&unscoped, &web));
+        assert_eq!(whole.outbound_services.len(), 4, "every service");
+        assert!(
+            whole
+                .clusters
+                .iter()
+                .any(|c| c.name == "outbound|8080|v1|echo.demo.svc.cluster.local")
+        );
+    }
+
+    /// Scenario: External hosts follow the scope
+    #[test]
+    fn external_hosts_follow_the_scope() {
+        let m = scoped_mesh();
+        let web = proxy_config(&m, &node("web-1.shop", "shop"));
+        let [clusters, _, _, _, external] = scope_summary(&web);
+        assert_eq!(
+            external,
+            [
+                "api.example.com:443 egress|plexus-egress/egress",
+                "other.example.org:443 egress|plexus-egress/egress"
+            ],
+            "by name and by *.suffix; pay.example.com and x.example.com are not listed"
+        );
+        assert_eq!(
+            clusters,
+            [
+                "egress|plexus-egress/egress",
+                "outbound|8080||web.shop.svc.cluster.local"
+            ]
+        );
+        plexus_proxy::config::Config::try_from(web).unwrap();
+    }
+
+    /// Scenario: Invalid scope entries are skipped
+    #[test]
+    fn invalid_scope_entries_are_skipped() {
+        let m = scoped_mesh();
+        let t = proxy_config(&m, &node("t-1.team", "team"));
+        let [clusters, hosts, outbound, endpoints, external] = scope_summary(&t);
+        assert_eq!(clusters, ["outbound|5432||db.data.svc.cluster.local"]);
+        assert!(hosts.is_empty() && external.is_empty());
+        assert_eq!(outbound, ["10.96.0.12:5432"]);
+        assert_eq!(endpoints, ["10.0.0.3:5432"]);
+        // A local listener keeps its route table, empty without a service in scope.
+        let local = proxy_config(&m, &node("local", "team"));
+        assert_eq!(
+            local
+                .route_tables
+                .iter()
+                .map(|t| (t.name.as_str(), t.virtual_hosts.len()))
+                .collect::<Vec<_>>(),
+            [("outbound|8080", 0)]
+        );
+        plexus_proxy::config::Config::try_from(local).unwrap();
     }
 }

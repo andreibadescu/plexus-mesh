@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crd::{
     AccessPolicySpec, DestinationPolicySpec, ExternalServiceSpec, GatewaySpec, JwtPolicySpec,
-    MtlsPolicySpec, TrafficRouteSpec,
+    MtlsPolicySpec, ProxyScopeSpec, TrafficRouteSpec,
 };
 
 #[derive(
@@ -258,6 +258,8 @@ pub struct Mesh {
     pub gateways: Vec<Named<GatewaySpec>>,
     #[serde(default)]
     pub external_services: Vec<Named<ExternalServiceSpec>>,
+    #[serde(default)]
+    pub proxy_scopes: Vec<Named<ProxyScopeSpec>>,
     /// Meshed pods and their labels (filled by the Kubernetes source).
     #[serde(default)]
     pub workloads: Vec<Workload>,
@@ -331,6 +333,8 @@ impl Mesh {
         self.gateways
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.external_services
+            .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        self.proxy_scopes
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.workloads
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));

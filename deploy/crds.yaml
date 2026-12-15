@@ -621,3 +621,53 @@ spec:
         type: object
     served: true
     storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: proxyscopes.mesh.plexus.dev
+spec:
+  group: mesh.plexus.dev
+  names:
+    kind: ProxyScope
+    plural: proxyscopes
+    shortNames:
+    - ps
+    singular: proxyscope
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for ProxyScopeSpec via `CustomResource`
+        properties:
+          spec:
+            description: The services and external hosts that the selected sidecars get.
+            properties:
+              hosts:
+                default: []
+                description: |-
+                  `namespace/host` entries. The namespace is a name, `.` for the proxy's
+                  own namespace or `*` for any. The host is `*`, a service name or an
+                  ExternalService host, exactly or as `*.suffix`.
+                items:
+                  type: string
+                type: array
+              selector:
+                default: {}
+                description: |-
+                  Empty applies to the whole namespace, or, in the root namespace, to
+                  every namespace without a scope of its own.
+                properties:
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                type: object
+            type: object
+        required:
+        - spec
+        title: ProxyScope
+        type: object
+    served: true
+    storage: true

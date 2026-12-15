@@ -45,7 +45,7 @@ kubectl apply -f crds.yaml
 kubectl wait --for condition=established --timeout=60s \
     crd/trafficroutes.mesh.plexus.dev crd/destinationpolicies.mesh.plexus.dev \
     crd/accesspolicies.mesh.plexus.dev crd/mtlspolicies.mesh.plexus.dev crd/jwtpolicies.mesh.plexus.dev \
-    crd/gateways.mesh.plexus.dev crd/externalservices.mesh.plexus.dev
+    crd/gateways.mesh.plexus.dev crd/externalservices.mesh.plexus.dev crd/proxyscopes.mesh.plexus.dev
 sed 's/value: permissive/value: strict/' plexus-control.yaml | kubectl apply -f -
 kubectl -n plexus-system rollout status deploy/plexus-control --timeout=180s
 i=0

@@ -8,9 +8,9 @@
 
 ## 2. Scopes
 
-- [ ] 2.1 `ProxyScope` CRD and model field, Kubernetes watch, RBAC, CRD
+- [x] 2.1 `ProxyScope` CRD and model field, Kubernetes watch, RBAC, CRD
   manifest
-- [ ] 2.2 Scope lookup and entry matching; scoped config pruning in
+- [x] 2.2 Scope lookup and entry matching; scoped config pruning in
   `proxy_config`; scope on `/debug/proxies`; unit tests
 
 ## 3. Verification and delivery

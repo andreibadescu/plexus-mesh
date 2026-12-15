@@ -416,6 +416,28 @@ pub enum ExternalProtocol {
     Tls,
 }
 
+/// The services and external hosts that the selected sidecars get.
+#[derive(CustomResource, Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[kube(
+    group = "mesh.plexus.dev",
+    version = "v1alpha1",
+    kind = "ProxyScope",
+    namespaced,
+    shortname = "ps"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyScopeSpec {
+    /// Empty applies to the whole namespace, or, in the root namespace, to
+    /// every namespace without a scope of its own.
+    #[serde(default)]
+    pub selector: WorkloadSelector,
+    /// `namespace/host` entries. The namespace is a name, `.` for the proxy's
+    /// own namespace or `*` for any. The host is `*`, a service name or an
+    /// ExternalService host, exactly or as `*.suffix`.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+}
+
 /// Every CRD manifest, as written to `deploy/crds.yaml`.
 pub fn manifests() -> anyhow::Result<String> {
     use kube::CustomResourceExt;
@@ -428,6 +450,7 @@ pub fn manifests() -> anyhow::Result<String> {
         JwtPolicy::crd(),
         Gateway::crd(),
         ExternalService::crd(),
+        ProxyScope::crd(),
     ] {
         out.push_str("---\n");
         out.push_str(&serde_yaml::to_string(&crd)?);

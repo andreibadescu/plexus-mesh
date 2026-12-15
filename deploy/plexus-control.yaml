@@ -34,6 +34,7 @@ rules:
       - jwtpolicies
       - gateways
       - externalservices
+      - proxyscopes
     verbs: [get, list, watch]
   - apiGroups: [authentication.k8s.io]
     resources: [tokenreviews]

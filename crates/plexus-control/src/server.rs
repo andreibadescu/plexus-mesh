@@ -46,6 +46,8 @@ pub struct ProxyStatus {
     pub acked_version: String,
     pub last_nack: Option<Nack>,
     pub accepts_deltas: bool,
+    /// The ProxyScope that applies, as `namespace/name`.
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -222,6 +224,7 @@ impl Discovery for DiscoveryService {
                     acked_version: first.version_info.clone(),
                     last_nack: None,
                     accepts_deltas: node.accepts_deltas,
+                    scope: None,
                 },
             );
         state.metrics.connected.inc();
@@ -283,6 +286,9 @@ async fn serve_stream(
             let model = mesh.borrow_and_update().clone();
             let cfg = translate::proxy_config(&model, node);
             let version = translate::version(&cfg);
+            let scope =
+                translate::scope_for(&model, node).map(|s| format!("{}/{}", s.namespace, s.name));
+            state.update(stream_id, |p| p.scope = scope);
             if version == current && base.is_none() && nonce == 0 {
                 // The proxy already runs this config.
                 base = Some((version.clone(), cfg.clone()));

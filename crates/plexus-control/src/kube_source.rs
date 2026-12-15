@@ -15,7 +15,8 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, watch};
 
 use crate::crd::{
-    AccessPolicy, DestinationPolicy, ExternalService, Gateway, JwtPolicy, MtlsPolicy, TrafficRoute,
+    AccessPolicy, DestinationPolicy, ExternalService, Gateway, JwtPolicy, MtlsPolicy, ProxyScope,
+    TrafficRoute,
 };
 use crate::model::{
     AppProtocol, Endpoint, Mesh, MeshSettings, Named, Service, ServicePort, Workload,
@@ -91,6 +92,7 @@ pub struct Objects {
     pub jwt_policies: Vec<Arc<JwtPolicy>>,
     pub gateways: Vec<Arc<Gateway>>,
     pub external_services: Vec<Arc<ExternalService>>,
+    pub proxy_scopes: Vec<Arc<ProxyScope>>,
 }
 
 fn named<K: Resource, S>(objects: &[Arc<K>], spec: impl Fn(&K) -> S) -> Vec<Named<S>> {
@@ -210,6 +212,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
         jwt_policies: named(&o.jwt_policies, |p| p.spec.clone()),
         gateways: named(&o.gateways, |g| g.spec.clone()),
         external_services: named(&o.external_services, |e| e.spec.clone()),
+        proxy_scopes: named(&o.proxy_scopes, |s| s.spec.clone()),
         workloads: pods
             .iter()
             .filter(|p| has_sidecar(p))
@@ -247,6 +250,7 @@ struct Stores {
     jwt_policies: Store<JwtPolicy>,
     gateways: Store<Gateway>,
     external_services: Store<ExternalService>,
+    proxy_scopes: Store<ProxyScope>,
 }
 
 impl Stores {
@@ -262,6 +266,7 @@ impl Stores {
             jwt_policies: self.jwt_policies.state(),
             gateways: self.gateways.state(),
             external_services: self.external_services.state(),
+            proxy_scopes: self.proxy_scopes.state(),
         }
     }
 }
@@ -296,7 +301,13 @@ pub async fn run(
     let (gateways, w) = reflector::store();
     watch_into(Api::<Gateway>::all(client.clone()), w, notify.clone());
     let (external_services, w) = reflector::store();
-    watch_into(Api::<ExternalService>::all(client), w, notify.clone());
+    watch_into(
+        Api::<ExternalService>::all(client.clone()),
+        w,
+        notify.clone(),
+    );
+    let (proxy_scopes, w) = reflector::store();
+    watch_into(Api::<ProxyScope>::all(client), w, notify.clone());
     let stores = Stores {
         services,
         slices,
@@ -308,6 +319,7 @@ pub async fn run(
         jwt_policies,
         gateways,
         external_services,
+        proxy_scopes,
     };
     stores.services.wait_until_ready().await?;
     stores.slices.wait_until_ready().await?;
@@ -319,6 +331,7 @@ pub async fn run(
     stores.jwt_policies.wait_until_ready().await?;
     stores.gateways.wait_until_ready().await?;
     stores.external_services.wait_until_ready().await?;
+    stores.proxy_scopes.wait_until_ready().await?;
     tracing::info!("kubernetes caches synced");
     loop {
         let mesh = build_mesh(&settings, &stores.snapshot());
@@ -381,6 +394,11 @@ mod tests {
                 "metadata": { "name": "strict", "namespace": "demo" },
                 "spec": { "mode": "STRICT" }
             }))],
+            proxy_scopes: vec![obj(serde_json::json!({
+                "apiVersion": "mesh.plexus.dev/v1alpha1", "kind": "ProxyScope",
+                "metadata": { "name": "client", "namespace": "demo" },
+                "spec": { "selector": { "matchLabels": { "app": "client" } }, "hosts": ["./echo"] }
+            }))],
             ..Default::default()
         };
         let mesh = build_mesh(&MeshSettings::default(), &objects);
@@ -409,6 +427,13 @@ mod tests {
             mesh.mtls_policies[0].spec.mode,
             crate::model::MtlsMode::Strict
         );
+        let scope = &mesh.proxy_scopes[0];
+        assert_eq!(
+            (scope.namespace.as_str(), scope.name.as_str()),
+            ("demo", "client")
+        );
+        assert_eq!(scope.spec.hosts, ["./echo"]);
+        assert_eq!(scope.spec.selector.match_labels["app"], "client");
     }
 
     /// Scenario: Gateway objects and gateway pods build the model
