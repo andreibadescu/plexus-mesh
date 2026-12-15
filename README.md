@@ -29,6 +29,10 @@ Label a namespace and its pods get a sidecar that gives them:
 - **Ingress gateways** (`Gateway`): HTTP and HTTPS listeners for clients outside
   the mesh, routed by host and path with `TrafficRoute` rules to mesh services
   over mTLS, with tokens and request rules checked at the edge.
+- **Egress** (`ExternalService`): hosts outside the mesh that workloads call by
+  name, over HTTP or their own TLS. Sidecars send that traffic through an egress
+  gateway, which checks the caller's identity and the host, or directly. With
+  the `REGISTRY_ONLY` outbound policy, nothing else leaves the mesh.
 - **HTTP/1.1 and HTTP/2 routing** by host, path and headers, with weighted traffic
   splitting between versions.
 - **Resilience**: retries, per-try and route timeouts, circuit breaking
@@ -36,7 +40,8 @@ Label a namespace and its pods get a sidecar that gives them:
 - **Load balancing**: round robin, least request (power of two choices) or random.
 - **TCP proxying** and transparent capture with iptables. Calls to a meshed pod's
   IP address, as headless Services and StatefulSets make, use mTLS at L4 to that
-  pod. Unknown destinations pass through unchanged.
+  pod. Unknown destinations pass through unchanged, unless the outbound policy
+  is `REGISTRY_ONLY`.
 - **Observability**: Prometheus metrics, config dump, certificate info and
   control plane views of connected proxies and NACKs. A rejected config version is
   retried every 5 seconds until it applies.
@@ -58,8 +63,8 @@ Label a namespace and its pods get a sidecar that gives them:
 | [`plexus-identity`](crates/plexus-identity) | SPIFFE IDs, CA, rustls verifiers |
 | [`plexus-echo`](crates/plexus-echo) | Test-only echo server and client |
 
-Not yet supported: Envoy xDS compatibility, egress gateways, multi-cluster,
-WebSockets and tracing exporters. Each change under
+Not yet supported: Envoy xDS compatibility, TLS origination for external
+services, multi-cluster, WebSockets and tracing exporters. Each change under
 [`openspec/changes/archive`](openspec/changes/archive) lists what it left out.
 
 ## Try it locally
@@ -153,7 +158,8 @@ The mTLS mode comes from the most specific policy: workload, then namespace, the
 `plexus-system`, then `PLEXUS_MTLS_MODE`. Plaintext connections have no identity,
 so only rules without `principals` or `namespaces` can admit them.
 
-Rules can also name `methods`, `paths` and `headers`, and sources can name
+Rules can also name `methods`, `paths`, `headers` and `hosts` (the Host
+without its port, matched exactly, by `*.suffix` or `*`), and sources can name
 `requestPrincipals` (`<issuer>/<subject>` of a verified JWT). Paths, header values
 and principals match exactly, by prefix (`/api/*`) or by suffix (`*.css`), and
 `*` matches any value. A header sent on several lines matches an `ALLOW` rule
@@ -258,8 +264,10 @@ closed, including one that is still sending its request headers; a request in
 progress is never cut. Each listener holds at most 10000 connections and closes
 further ones as soon as it accepts them, counting them in
 `plexus_connections_overflow_total`. Set `PLEXUS_GATEWAY_IDLE_SECONDS` and
-`PLEXUS_GATEWAY_MAX_CONNECTIONS` on the gateway container to change them. Only a
-route `timeout` bounds a request whose body or response is slow.
+`PLEXUS_GATEWAY_MAX_CONNECTIONS` on the gateway container to change them. A
+request on a route without `timeout` gets 504 if its response has not started
+within 60 seconds; set `PLEXUS_GATEWAY_REQUEST_TIMEOUT_SECONDS` to change that,
+or 0 to turn it off. A route's own `timeout` replaces it.
 
 `AccessPolicy` and `JwtPolicy` objects that select the gateway pods check every
 request at their listeners, as on a port checked per request but with no peer
@@ -278,6 +286,68 @@ spec:
     - from: [{ requestPrincipals: ["https://issuer.example.com/*"] }]
 ```
 
+### Egress gateway
+
+An `ExternalService` registers hosts outside the mesh by name. Each port says
+how a sidecar learns the host of a captured connection: `HTTP` from the Host of
+the first request, `TLS` from the server name of the application's own TLS. A
+captured connection on such a port, to an address that is not a service or a
+pod behind one, goes to the matching host and port: through the named egress
+gateway, or without one, straight to `addresses` or the host's DNS addresses.
+Each host and port belongs to the first ExternalService in namespace and name
+order.
+
+[`deploy/plexus-egress.yaml`](deploy/plexus-egress.yaml) runs an egress gateway
+pod. A `Gateway` with an `EGRESS` listener gives it the ExternalServices that
+name it, from the namespaces in `routeNamespaces`. Sidecars open an HTTP CONNECT
+tunnel to a ready gateway pod over mTLS, and the gateway connects to the host
+itself, so a workload cannot pick the address behind an allowed name. The
+access policies that select the gateway see the caller's SPIFFE ID, the
+destination port and the host. A tunnel carries bytes, so rules with `methods`,
+`paths`, `headers` or `requestPrincipals` fail closed on it: in an `ALLOW`
+policy they admit nothing, and in a `DENY` policy they refuse the callers and
+hosts they name.
+
+```yaml
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: Gateway
+metadata: { name: egress, namespace: plexus-egress }
+spec:
+  selector: { matchLabels: { app: plexus-egress } }
+  routeNamespaces: [shop]
+  listeners: [{ name: tunnels, port: 15443, protocol: EGRESS }]
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: ExternalService
+metadata: { name: payments, namespace: shop }
+spec:
+  hosts: [api.payments.example]
+  ports:
+    - { name: https, port: 443, protocol: TLS }
+  egressGateway: plexus-egress/egress   # omit to connect from the sidecar
+  # addresses: [203.0.113.10]           # instead of DNS
+---
+apiVersion: mesh.plexus.dev/v1alpha1
+kind: AccessPolicy
+metadata: { name: payments-callers, namespace: plexus-egress }
+spec:
+  selector: { matchLabels: { app: plexus-egress } }
+  rules:
+    - from: [{ principals: ["spiffe://cluster.local/ns/shop/sa/checkout"] }]
+      hosts: [api.payments.example]
+```
+
+If the named Gateway or its `EGRESS` listener is missing, or no gateway pod is
+ready, connections for its hosts are closed, never sent directly. Open tunnels
+are closed when a new policy no longer admits them. The gateway counts tunnels
+in `plexus_external_connections_total` by destination, caller and result.
+
+By default, captured connections to unknown destinations pass through. Set
+`PLEXUS_OUTBOUND_POLICY=registry-only` on the control plane, or
+`settings.outboundPolicy: REGISTRY_ONLY` in local mode, and sidecars close
+connections to anything that is not a service, a pod behind a service or a
+registered host and port, counting them in `plexus_outbound_blocked_total`.
+
 ### Ports
 
 | Port | Where | Purpose |
@@ -291,6 +361,7 @@ spec:
 | 15015 | control plane, localhost | `/debug/proxies` (use `kubectl port-forward`) |
 | 15017 | control plane | Injection webhook (Service port 443) |
 | 8080, 8443 | ingress gateway | `Gateway` listeners in `deploy/plexus-ingress.yaml` (any port from 1024) |
+| 15443 | egress gateway | `EGRESS` listener in `deploy/plexus-egress.yaml` (mTLS from sidecars) |
 
 On a gateway pod, the admin and health ports are the same as on a sidecar, and
 there are no capture ports.
@@ -335,6 +406,21 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
 - Gateways check every request as above, with or without policies. They append
   the client address to `x-forwarded-for`; entries before it come from the
   client.
+- A request whose body arrives slowly, or an HTTP/2 stream that never ends, is
+  a request in progress, so the gateway idle timeout does not close its
+  connection; only its route `timeout` or the gateway request timeout bounds it,
+  and only until the response starts. A response body that the client reads
+  slowly is not bounded.
+- An egress gateway connects wherever the ExternalServices it admits point,
+  including addresses inside the cluster: admit only namespaces trusted with
+  that. Firewall rules should let only the egress gateway pods reach external
+  hosts.
+- For TLS, the host is the server name the application sends. The Host header
+  inside the encrypted stream is not checked, so a CDN that serves several
+  names on one address can be reached for any of them (domain fronting).
+- On a port that an ExternalService uses, sidecars wait up to 5 seconds for the
+  first bytes of a captured connection to an unknown address, so server-first
+  protocols on that port start late.
 - Service ports named `https` (or with `appProtocol: https`) are TCP: their
   traffic is TLS that the proxy cannot read.
 - Capture is IPv4 only.
@@ -389,7 +475,7 @@ independent review, then `./flow NAME ready SHA`.
 | Policy (done) | `AccessPolicy` and `MtlsPolicy` with per-namespace and per-workload scope |
 | L7 policy (done) | Path, method and header conditions, JWT authentication |
 | Ingress gateway (done) | `Gateway` listeners for HTTP and HTTPS, edge token and request checks, token hardening, connection limits |
-| Egress gateway | A mesh exit point for external services |
+| Egress gateway (done) | `ExternalService`, `EGRESS` gateway listeners, host conditions, registry-only outbound policy, gateway request timeout |
 | Efficiency | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
 | Ambient | Node-level L4 proxy integrated with the plexus CNI |
 
