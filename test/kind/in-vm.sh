@@ -90,12 +90,18 @@ https_port=$(kubectl -n plexus-ingress get svc plexus-ingress -o jsonpath='{.spe
 
 # Egress gateway, and servers outside the cluster on the kind Docker network:
 # HTTP on 8080 and, sharing the address, TLS on 8443 with a certificate for
-# api.example.com.
+# api.example.com from a test CA (rustls refuses a self-signed CA certificate
+# as a server certificate).
 kubectl apply -f plexus-egress.yaml
 kubectl -n plexus-egress rollout status deploy/plexus-egress --timeout=180s
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
-    -subj /CN=api.example.com -addext subjectAltName=DNS:api.example.com \
-    -keyout external.key -out external.crt 2>/dev/null
+    -subj /CN=external-test-ca -keyout external-ca.key -out external-ca.crt 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -subj /CN=api.example.com -keyout external.key -out external.csr 2>/dev/null
+printf '%s\n' subjectAltName=DNS:api.example.com basicConstraints=critical,CA:FALSE \
+    extendedKeyUsage=serverAuth keyUsage=critical,digitalSignature > external.ext
+openssl x509 -req -in external.csr -CA external-ca.crt -CAkey external-ca.key -CAcreateserial \
+    -days 1 -extfile external.ext -out external.crt 2>/dev/null
 # The server runs as an unprivileged user; this key exists only in the test VM.
 chmod 0644 external.key external.crt
 docker rm -f plexus-external plexus-external-tls >/dev/null 2>&1 || true
@@ -444,7 +450,7 @@ EOF
     before_https=$(egress_count "${client}" "${https_dest}" 'result="ok"')
     before_denied=$(egress_count "${intruder}" 'result="denied"')
     http=$(tally demo client http://api.example.com:8080/ --connect "${external_ip}:8080" --count 5)
-    ca=$(cat external.crt)
+    ca=$(cat external-ca.crt)
     https=$(tally demo client https://api.example.com:8443/ --connect "${external_ip}:8443" --count 5 \
         --ca-pem "${ca}")
     refused=$(tally demo intruder http://api.example.com:8080/ --connect "${external_ip}:8080" --count 5)
