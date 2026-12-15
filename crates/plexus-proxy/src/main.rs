@@ -66,6 +66,9 @@ struct RunArgs {
     /// Seconds to keep serving open connections after SIGTERM.
     #[arg(long, env = "PLEXUS_DRAIN_SECONDS", default_value_t = 5)]
     drain: u64,
+    /// Gateway TLS credentials: `<dir>/<name>/tls.crt` and `tls.key`.
+    #[arg(long, env = "PLEXUS_CERT_DIR", default_value = "/etc/plexus/certs")]
+    cert_dir: PathBuf,
 }
 
 #[derive(Parser)]
@@ -135,6 +138,7 @@ async fn run(a: RunArgs) -> Result<()> {
             cert_ttl: Duration::from_secs(a.cert_ttl),
             drain: Duration::from_secs(a.drain),
             app_probes: serde_json::from_str(&a.app_probes).context("parse PLEXUS_APP_PROBES")?,
+            cert_dir: a.cert_dir,
         },
         shutdown_signal(),
     )

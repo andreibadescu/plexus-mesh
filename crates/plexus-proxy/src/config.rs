@@ -38,10 +38,21 @@ pub struct ListenerCfg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListenerKind {
-    Http { route_table: String },
-    Tcp { cluster: String },
+    Http {
+        route_table: String,
+    },
+    Tcp {
+        cluster: String,
+    },
     OutboundCapture,
-    Inbound { target_port: Option<u16> },
+    Inbound {
+        target_port: Option<u16>,
+    },
+    /// Requests from outside the mesh. `tls` names the credential of an HTTPS listener.
+    Gateway {
+        route_table: String,
+        tls: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -316,6 +327,23 @@ impl TryFrom<pb::ProxyConfig> for Config {
                         p => Some(port(&l.name, p)?),
                     },
                 },
+                Some(pb::listener::Kind::Gateway(g)) => {
+                    table_ref(&l.name, &g.route_table)?;
+                    let tls = match g.tls_credential.as_str() {
+                        "" => None,
+                        name if plexus_api::valid_credential_name(name) => Some(name.to_owned()),
+                        name => {
+                            return err(format!(
+                                "listener {}: invalid TLS credential name {name:?}",
+                                l.name
+                            ));
+                        }
+                    };
+                    ListenerKind::Gateway {
+                        route_table: g.route_table,
+                        tls,
+                    }
+                }
                 None => return err(format!("listener {}: missing kind", l.name)),
             };
             if !names.insert(l.name.clone()) || !addrs.insert(addr) {

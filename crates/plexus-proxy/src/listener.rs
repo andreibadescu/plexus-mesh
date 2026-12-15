@@ -21,11 +21,11 @@ pub fn spawn(
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer)) => {
                     let _ = stream.set_nodelay(true);
                     let state = state.clone();
                     let cfg = cfg.load_full();
-                    tokio::spawn(async move { dispatch(state, cfg, stream).await });
+                    tokio::spawn(async move { dispatch(state, cfg, stream, peer).await });
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "accept failed");
@@ -36,12 +36,18 @@ pub fn spawn(
     })
 }
 
-async fn dispatch(state: Arc<ProxyState>, cfg: Arc<ListenerCfg>, stream: TcpStream) {
+async fn dispatch(
+    state: Arc<ProxyState>,
+    cfg: Arc<ListenerCfg>,
+    stream: TcpStream,
+    peer: SocketAddr,
+) {
     match &cfg.kind {
         ListenerKind::Http { route_table } => {
             let ctx = Arc::new(HttpCtx {
                 listener: cfg.name.clone(),
                 route_table: route_table.clone(),
+                edge: None,
             });
             http::serve(state, ctx, stream).await;
         }
@@ -49,6 +55,17 @@ async fn dispatch(state: Arc<ProxyState>, cfg: Arc<ListenerCfg>, stream: TcpStre
         ListenerKind::OutboundCapture => outbound(state, &cfg, stream).await,
         ListenerKind::Inbound { target_port } => {
             inbound::handle(&state, &cfg, *target_port, stream).await
+        }
+        ListenerKind::Gateway { route_table, tls } => {
+            crate::gateway::serve(
+                state.clone(),
+                &cfg,
+                route_table,
+                tls.as_deref(),
+                stream,
+                peer,
+            )
+            .await
         }
     }
 }
@@ -106,6 +123,7 @@ async fn outbound(state: Arc<ProxyState>, cfg: &ListenerCfg, stream: TcpStream) 
             let ctx = Arc::new(HttpCtx {
                 listener: cfg.name.clone(),
                 route_table,
+                edge: None,
             });
             http::serve(state, ctx, stream).await;
         }

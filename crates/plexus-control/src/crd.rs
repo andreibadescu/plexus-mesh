@@ -23,6 +23,11 @@ pub struct TrafficRouteSpec {
     /// Ordered HTTP rules; the first matching rule wins.
     #[serde(default)]
     pub http: Vec<HttpRule>,
+    /// Gateways that serve this route: `name` (in this namespace) or
+    /// `namespace/name`. With gateways, `hosts` are the host names clients use at
+    /// those gateways, and the route no longer applies inside the mesh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
@@ -297,6 +302,64 @@ pub struct JwtIssuer {
     pub allow_missing_expiry: bool,
 }
 
+/// Listeners on gateway pods, which take requests from outside the mesh.
+#[derive(CustomResource, Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[kube(
+    group = "mesh.plexus.dev",
+    version = "v1alpha1",
+    kind = "Gateway",
+    namespaced,
+    shortname = "gw"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewaySpec {
+    /// Gateway pods (annotated `plexus.dev/inject: gateway`) in this namespace
+    /// with all of these labels.
+    #[serde(default)]
+    pub selector: WorkloadSelector,
+    /// Namespaces whose TrafficRoutes may bind to this Gateway; `*` admits every
+    /// namespace. Empty admits this namespace only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_namespaces: Vec<String>,
+    #[serde(default)]
+    pub listeners: Vec<GatewayListener>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayListener {
+    pub name: String,
+    /// Port on the gateway pod. One listener per port: a later Gateway's listener
+    /// on a port already in use is skipped.
+    #[schemars(range(min = 1))]
+    pub port: u16,
+    #[serde(default)]
+    pub protocol: GatewayProtocol,
+    /// Host names served: exact, `*.suffix` or `*`. Empty serves every host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// Required for HTTPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<GatewayTls>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GatewayProtocol {
+    #[default]
+    Http,
+    Https,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayTls {
+    /// Directory under the gateway proxy's certificate directory
+    /// (`/etc/plexus/certs`) that holds `tls.crt` and `tls.key`: mount the TLS
+    /// Secret there. Lowercase letters, digits, `-` and `.`.
+    pub credential_name: String,
+}
+
 /// Every CRD manifest, as written to `deploy/crds.yaml`.
 pub fn manifests() -> anyhow::Result<String> {
     use kube::CustomResourceExt;
@@ -307,6 +370,7 @@ pub fn manifests() -> anyhow::Result<String> {
         AccessPolicy::crd(),
         MtlsPolicy::crd(),
         JwtPolicy::crd(),
+        Gateway::crd(),
     ] {
         out.push_str("---\n");
         out.push_str(&serde_yaml::to_string(&crd)?);

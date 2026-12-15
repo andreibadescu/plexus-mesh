@@ -156,23 +156,109 @@ fn rewrite_probes(pod: &mut Pod) -> (serde_json::Map<String, serde_json::Value>,
     (probes, excluded)
 }
 
-fn needs_injection(pod: &Pod) -> bool {
-    let opted_out = pod
-        .metadata
+fn annotation<'a>(pod: &'a Pod, name: &str) -> Option<&'a str> {
+    pod.metadata
         .annotations
         .as_ref()
-        .and_then(|a| a.get(INJECT_ANNOTATION))
-        .is_some_and(|v| v == "false");
-    let host_network = pod
-        .spec
+        .and_then(|a| a.get(name))
+        .map(String::as_str)
+}
+
+fn host_network(pod: &Pod) -> bool {
+    pod.spec
         .as_ref()
         .and_then(|s| s.host_network)
-        .unwrap_or(false);
-    !opted_out && !host_network && !crate::kube_source::has_sidecar(pod)
+        .unwrap_or(false)
+}
+
+fn needs_injection(pod: &Pod) -> bool {
+    annotation(pod, INJECT_ANNOTATION) != Some("false")
+        && !host_network(pod)
+        && !crate::kube_source::has_sidecar(pod)
+}
+
+/// Settings every proxy reads from its environment.
+fn proxy_env(cfg: &InjectConfig) -> Vec<EnvVar> {
+    vec![
+        env("PLEXUS_CONTROL_PLANE", &cfg.control_plane_url),
+        env("PLEXUS_CONTROL_PLANE_NAME", &cfg.control_plane_name),
+        env("PLEXUS_CA_ROOT_PEM", &cfg.ca_root_pem),
+        env("PLEXUS_TOKEN_FILE", &format!("{TOKEN_DIR}/token")),
+        env("PLEXUS_TRUST_DOMAIN", &cfg.trust_domain),
+        field_env("POD_NAME", "metadata.name"),
+        field_env("POD_NAMESPACE", "metadata.namespace"),
+        field_env("POD_IP", "status.podIP"),
+    ]
+}
+
+fn token_mount() -> VolumeMount {
+    VolumeMount {
+        name: TOKEN_VOLUME.into(),
+        mount_path: TOKEN_DIR.into(),
+        read_only: Some(true),
+        ..Default::default()
+    }
+}
+
+/// The service account token for the control plane's audience.
+fn token_volume() -> Volume {
+    Volume {
+        name: TOKEN_VOLUME.into(),
+        projected: Some(ProjectedVolumeSource {
+            sources: Some(vec![VolumeProjection {
+                service_account_token: Some(ServiceAccountTokenProjection {
+                    audience: Some(AUDIENCE.into()),
+                    expiration_seconds: Some(3600),
+                    path: "token".into(),
+                }),
+                ..Default::default()
+            }]),
+            default_mode: None,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A gateway pod runs the proxy as its own `plexus-proxy` container. It gets the
+/// proxy settings and token, and no capture or sidecar. Image `auto` becomes the
+/// proxy image.
+fn inject_gateway(pod: &Pod, cfg: &InjectConfig) -> Option<Pod> {
+    if annotation(pod, STATUS_ANNOTATION) == Some("injected") || host_network(pod) {
+        return None;
+    }
+    let mut out = pod.clone();
+    let spec = out.spec.as_mut()?;
+    let proxy = spec
+        .containers
+        .iter_mut()
+        .find(|c| c.name == PROXY_CONTAINER)?;
+    if proxy.image.as_deref().is_none_or(|i| i == "auto") {
+        proxy.image = Some(cfg.proxy_image.clone());
+        proxy.image_pull_policy = Some(cfg.image_pull_policy.clone());
+    }
+    let wanted = proxy_env(cfg);
+    let env = proxy.env.get_or_insert_with(Vec::new);
+    env.retain(|e| !wanted.iter().any(|w| w.name == e.name));
+    env.extend(wanted);
+    proxy
+        .volume_mounts
+        .get_or_insert_with(Vec::new)
+        .push(token_mount());
+    spec.volumes
+        .get_or_insert_with(Vec::new)
+        .push(token_volume());
+    out.metadata
+        .annotations
+        .get_or_insert_with(Default::default)
+        .insert(STATUS_ANNOTATION.into(), "injected".into());
+    Some(out)
 }
 
 /// Return the mutated pod, or `None` when the pod must be left alone.
 pub fn inject(pod: &Pod, cfg: &InjectConfig) -> Option<Pod> {
+    if annotation(pod, INJECT_ANNOTATION) == Some(crate::kube_source::GATEWAY_INJECTION) {
+        return inject_gateway(pod, cfg);
+    }
     if !needs_injection(pod) {
         return None;
     }
@@ -232,20 +318,15 @@ pub fn inject(pod: &Pod, cfg: &InjectConfig) -> Option<Pod> {
         args: Some(vec!["run".into()]),
         // Native sidecar: started before, and stopped after, the app containers.
         restart_policy: Some("Always".into()),
-        env: Some(vec![
-            env("PLEXUS_CONTROL_PLANE", &cfg.control_plane_url),
-            env("PLEXUS_CONTROL_PLANE_NAME", &cfg.control_plane_name),
-            env("PLEXUS_CA_ROOT_PEM", &cfg.ca_root_pem),
-            env("PLEXUS_TOKEN_FILE", &format!("{TOKEN_DIR}/token")),
-            env("PLEXUS_TRUST_DOMAIN", &cfg.trust_domain),
-            env(
-                "PLEXUS_APP_PROBES",
-                &serde_json::Value::Object(app_probes).to_string(),
-            ),
-            field_env("POD_NAME", "metadata.name"),
-            field_env("POD_NAMESPACE", "metadata.namespace"),
-            field_env("POD_IP", "status.podIP"),
-        ]),
+        env: Some(
+            proxy_env(cfg)
+                .into_iter()
+                .chain([env(
+                    "PLEXUS_APP_PROBES",
+                    &serde_json::Value::Object(app_probes).to_string(),
+                )])
+                .collect(),
+        ),
         ports: Some(vec![ContainerPort {
             name: Some("plexus-health".into()),
             container_port: HEALTH_PORT,
@@ -268,33 +349,16 @@ pub fn inject(pod: &Pod, cfg: &InjectConfig) -> Option<Pod> {
             }),
             ..Default::default()
         }),
-        volume_mounts: Some(vec![VolumeMount {
-            name: TOKEN_VOLUME.into(),
-            mount_path: TOKEN_DIR.into(),
-            read_only: Some(true),
-            ..Default::default()
-        }]),
+        volume_mounts: Some(vec![token_mount()]),
         ..Default::default()
     };
     let spec = out.spec.get_or_insert_with(Default::default);
     let mut inits = vec![init, proxy];
     inits.extend(spec.init_containers.take().unwrap_or_default());
     spec.init_containers = Some(inits);
-    spec.volumes.get_or_insert_with(Vec::new).push(Volume {
-        name: TOKEN_VOLUME.into(),
-        projected: Some(ProjectedVolumeSource {
-            sources: Some(vec![VolumeProjection {
-                service_account_token: Some(ServiceAccountTokenProjection {
-                    audience: Some(AUDIENCE.into()),
-                    expiration_seconds: Some(3600),
-                    path: "token".into(),
-                }),
-                ..Default::default()
-            }]),
-            default_mode: None,
-        }),
-        ..Default::default()
-    });
+    spec.volumes
+        .get_or_insert_with(Vec::new)
+        .push(token_volume());
     out.metadata
         .annotations
         .get_or_insert_with(Default::default)
@@ -499,6 +563,83 @@ mod tests {
             parsed["/app-health/app/readiness"].host.as_deref(),
             Some("app.internal")
         );
+    }
+
+    /// Scenario: Gateway pods get proxy settings without capture
+    #[test]
+    fn gateway_pods_get_proxy_settings_without_capture() {
+        let gateway: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "ingress", "annotations": { INJECT_ANNOTATION: "gateway" } },
+            "spec": { "containers": [{
+                "name": PROXY_CONTAINER,
+                "image": "auto",
+                "args": ["run"],
+                "env": [{ "name": "PLEXUS_CERT_DIR", "value": "/certs" },
+                        { "name": "PLEXUS_CONTROL_PLANE", "value": "https://elsewhere:1" }],
+                "volumeMounts": [{ "name": "certs", "mountPath": "/certs" }]
+            }] }
+        }))
+        .unwrap();
+        let out = inject(&gateway, &cfg()).unwrap();
+        let spec = out.spec.as_ref().unwrap();
+        assert!(spec.init_containers.is_none(), "no capture or sidecar");
+        assert_eq!(spec.containers.len(), 1);
+        let proxy = &spec.containers[0];
+        assert_eq!(proxy.image.as_deref(), Some("plexus-proxy:dev"));
+        assert_eq!(proxy.args.as_deref().unwrap(), ["run"]);
+        let env = proxy.env.as_ref().unwrap();
+        let value = |name: &str| {
+            let found: Vec<_> = env.iter().filter(|e| e.name == name).collect();
+            assert_eq!(found.len(), 1, "{name} once");
+            found[0].clone()
+        };
+        assert_eq!(value("PLEXUS_CERT_DIR").value.as_deref(), Some("/certs"));
+        assert_eq!(
+            value("PLEXUS_CONTROL_PLANE").value.as_deref(),
+            Some("https://plexus-control.plexus-system.svc:15010"),
+            "the injector owns the control plane settings"
+        );
+        assert_eq!(value("PLEXUS_CA_ROOT_PEM").value.as_deref(), Some("ROOT"));
+        assert_eq!(
+            value("PLEXUS_TOKEN_FILE").value.as_deref(),
+            Some("/var/run/secrets/plexus/token")
+        );
+        assert!(value("POD_NAME").value_from.is_some());
+        assert!(env.iter().all(|e| e.name != "PLEXUS_APP_PROBES"));
+        let mounts: Vec<&str> = proxy
+            .volume_mounts
+            .iter()
+            .flatten()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(mounts, ["certs", TOKEN_VOLUME]);
+        let token = spec.volumes.as_ref().unwrap()[0]
+            .projected
+            .as_ref()
+            .unwrap()
+            .sources
+            .as_ref()
+            .unwrap()[0]
+            .service_account_token
+            .as_ref()
+            .unwrap();
+        assert_eq!(token.audience.as_deref(), Some(AUDIENCE));
+        assert!(
+            inject(&out, &cfg()).is_none(),
+            "injecting again changes nothing"
+        );
+
+        let mut pinned = gateway.clone();
+        pinned.spec.as_mut().unwrap().containers[0].image = Some("registry/proxy:1".into());
+        let out = inject(&pinned, &cfg()).unwrap();
+        assert_eq!(
+            out.spec.unwrap().containers[0].image.as_deref(),
+            Some("registry/proxy:1"),
+            "an explicit image is kept"
+        );
+        let mut no_proxy = gateway;
+        no_proxy.spec.as_mut().unwrap().containers[0].name = "app".into();
+        assert!(inject(&no_proxy, &cfg()).is_none(), "nothing to configure");
     }
 
     #[test]

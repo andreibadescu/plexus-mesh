@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 use crate::ProxyState;
 use crate::authz::{RequestAttrs, authorize};
 use crate::cluster::{Body, BoxError};
-use crate::config::MtlsMode;
+use crate::config::{InboundCfg, MtlsMode};
 use crate::http::{local_reply, strip_hop_by_hop};
 use crate::metrics::{ClusterLabels, ListenerLabels, RequestLabels};
 
@@ -332,15 +332,29 @@ fn credential(v: &HeaderValue) -> Credential<'_> {
     Credential::Bearer(token)
 }
 
-fn reject_token(state: &ProxyState, ctx: &Ctx, reason: &str) -> Response<Body> {
+/// Who sent a request, and where: for the access policies, metrics and logs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Caller<'a> {
+    pub listener: &'a str,
+    /// The peer's SPIFFE ID; `None` for plaintext and for requests at a gateway.
+    pub peer: Option<&'a str>,
+    pub port: u16,
+}
+
+fn reject_token(state: &ProxyState, caller: &Caller<'_>, reason: &str) -> Response<Body> {
     state
         .metrics
         .jwt_rejected
         .get_or_create(&ListenerLabels {
-            listener: ctx.conn.listener.clone(),
+            listener: caller.listener.to_owned(),
         })
         .inc();
-    tracing::debug!(listener = %ctx.conn.listener, port = ctx.conn.port, reason, "request with an invalid token");
+    tracing::debug!(
+        listener = caller.listener,
+        port = caller.port,
+        reason,
+        "request with an invalid token"
+    );
     let mut r = local_reply(StatusCode::UNAUTHORIZED, "invalid token");
     r.headers_mut().insert(
         WWW_AUTHENTICATE,
@@ -355,9 +369,30 @@ async fn check_and_forward(
     req: Request<Incoming>,
 ) -> Response<Body> {
     let snapshot = state.config.load_full();
-    let inbound = &snapshot.inbound;
+    let caller = Caller {
+        listener: &ctx.conn.listener,
+        peer: ctx.conn.peer.as_deref(),
+        port: ctx.conn.port,
+    };
+    let path = match check_request(state, &snapshot.inbound, &caller, &req) {
+        Ok(path) => path,
+        Err(resp) => return resp,
+    };
+    drop(snapshot);
+    forward(ctx, req, &path).await
+}
+
+/// Normalize the path, verify a bearer token against the JWT issuers and apply
+/// the access policies. Returns the normalized path, or the reply for a request
+/// that is refused.
+pub(crate) fn check_request<B>(
+    state: &ProxyState,
+    inbound: &InboundCfg,
+    caller: &Caller<'_>,
+    req: &Request<B>,
+) -> Result<String, Response<Body>> {
     let Some(path) = normalize_path(req.uri().path()) else {
-        return local_reply(StatusCode::BAD_REQUEST, "invalid request path");
+        return Err(local_reply(StatusCode::BAD_REQUEST, "invalid request path"));
     };
 
     let mut verified = None;
@@ -366,12 +401,16 @@ async fn check_and_forward(
         match (values.next(), values.next()) {
             (None, _) => {}
             (Some(_), Some(_)) => {
-                return reject_token(state, ctx, "more than one Authorization header");
+                return Err(reject_token(
+                    state,
+                    caller,
+                    "more than one Authorization header",
+                ));
             }
             (Some(v), None) => match credential(v) {
                 Credential::Other => {}
                 Credential::Malformed => {
-                    return reject_token(state, ctx, "malformed bearer credential");
+                    return Err(reject_token(state, caller, "malformed bearer credential"));
                 }
                 Credential::Bearer(token) => {
                     let now = SystemTime::now()
@@ -379,7 +418,7 @@ async fn check_and_forward(
                         .map_or(0, |d| d.as_secs());
                     match plexus_identity::jwt::verify(&inbound.jwt_issuers, token, now) {
                         Ok(v) => verified = Some(v),
-                        Err(e) => return reject_token(state, ctx, &e.to_string()),
+                        Err(e) => return Err(reject_token(state, caller, &e.to_string())),
                     }
                 }
             },
@@ -399,22 +438,21 @@ async fn check_and_forward(
     };
     if let Err(reason) = authorize(
         &inbound.access_policies,
-        ctx.conn.peer.as_deref(),
-        ctx.conn.port,
+        caller.peer,
+        caller.port,
         Some(&attrs),
     ) {
         state
             .metrics
             .authz_denied
             .get_or_create(&ListenerLabels {
-                listener: ctx.conn.listener.clone(),
+                listener: caller.listener.to_owned(),
             })
             .inc();
-        tracing::debug!(listener = %ctx.conn.listener, peer = ctx.conn.peer.as_deref().unwrap_or(""), port = ctx.conn.port, path, %reason, "request refused by policy");
-        return local_reply(StatusCode::FORBIDDEN, "access denied");
+        tracing::debug!(listener = caller.listener, peer = caller.peer.unwrap_or(""), port = caller.port, path, %reason, "request refused by policy");
+        return Err(local_reply(StatusCode::FORBIDDEN, "access denied"));
     }
-    drop(snapshot);
-    forward(ctx, req, &path).await
+    Ok(path)
 }
 
 async fn forward(ctx: &Ctx, req: Request<Incoming>, path: &str) -> Response<Body> {

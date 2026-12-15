@@ -248,6 +248,7 @@ impl Mesh {
             cert_ttl,
             drain: Duration::ZERO,
             app_probes: Default::default(),
+            cert_dir: self.dir.join("certs"),
         }
     }
 

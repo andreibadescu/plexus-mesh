@@ -75,6 +75,7 @@ message Listener {
     TcpListener tcp = 5;
     OutboundCaptureListener outbound_capture = 6;
     InboundListener inbound = 7;
+    GatewayListener gateway = 8;
   }
 }
 
@@ -87,6 +88,15 @@ message TcpListener {
 }
 
 message OutboundCaptureListener {}
+
+// Requests from outside the mesh: checked against the gateway workload's
+// policies, then routed by host.
+message GatewayListener {
+  string route_table = 1;
+  // Directory under the proxy's certificate directory holding tls.crt and
+  // tls.key; empty serves plaintext.
+  string tls_credential = 2;
+}
 
 message InboundListener {
   // Port on 127.0.0.1 to forward to; 0 means the original destination port.

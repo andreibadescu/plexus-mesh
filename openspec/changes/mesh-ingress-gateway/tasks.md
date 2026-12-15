@@ -2,9 +2,9 @@
 
 ## 1. API and model
 
-- [ ] 1.1 `Gateway` CRD, `TrafficRoute.gateways` and `JwtIssuer.allowMissingExpiry`;
+- [x] 1.1 `Gateway` CRD, `TrafficRoute.gateways` and `JwtIssuer.allowMissingExpiry`;
   regenerate `deploy/crds.yaml`
-- [ ] 1.2 Proto: gateway listener kind and `allow_missing_expiry`; model with
+- [x] 1.2 Proto: gateway listener kind and `allow_missing_expiry`; model with
   gateways, gateway workloads and local gateway proxies; `https` ports as TCP
 
 ## 2. Token hardening
@@ -15,8 +15,8 @@
 
 ## 3. Control plane
 
-- [ ] 3.1 Translate gateways: listeners, route tables and no capture; unit tests
-- [ ] 3.2 Kubernetes source, RBAC and the injector's gateway mode; unit tests
+- [x] 3.1 Translate gateways: listeners, route tables and no capture; unit tests
+- [x] 3.2 Kubernetes source, RBAC and the injector's gateway mode; unit tests
 
 ## 4. Proxy
 

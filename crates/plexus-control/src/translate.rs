@@ -23,6 +23,10 @@ pub fn route_table_name(port: u16) -> String {
     format!("outbound|{port}")
 }
 
+pub fn gateway_route_table_name(port: u16) -> String {
+    format!("gateway|{port}")
+}
+
 /// Stable version string for a config: a hash of its encoding.
 pub fn version(cfg: &pb::ProxyConfig) -> String {
     let mut h = DefaultHasher::new();
@@ -226,35 +230,17 @@ fn virtual_host(
         .flat_map(|n| [n.clone(), format!("{n}:{}", sp.port)])
         .collect();
 
-    let mut routes = Vec::new();
+    // Routes bound to gateways do not apply inside the mesh.
     let traffic_route = mesh.routes.iter().find(|r| {
-        r.spec.hosts.iter().any(|h| {
-            mesh.resolve(h, &r.namespace)
-                .is_some_and(|s| s.name == svc.name && s.namespace == svc.namespace)
-        })
+        r.spec.gateways.is_empty()
+            && r.spec.hosts.iter().any(|h| {
+                mesh.resolve(h, &r.namespace)
+                    .is_some_and(|s| s.name == svc.name && s.namespace == svc.namespace)
+            })
     });
-    if let Some(tr) = traffic_route {
-        for (i, rule) in tr.spec.http.iter().enumerate() {
-            match rule_action(mesh, &tr.namespace, rule, sp.port, clusters) {
-                Ok(action) => {
-                    let matches: Vec<Option<&crd::HttpMatch>> = if rule.matches.is_empty() {
-                        vec![None]
-                    } else {
-                        rule.matches.iter().map(Some).collect()
-                    };
-                    for m in matches {
-                        routes.push(pb::Route {
-                            r#match: Some(pb_match(m)),
-                            action: Some(action.clone()),
-                        });
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(route = %format!("{}/{}", tr.namespace, tr.name), rule = i, "skipping rule: {e}")
-                }
-            }
-        }
-    }
+    let mut routes = traffic_route
+        .map(|tr| rule_routes(mesh, tr, sp.port, clusters))
+        .unwrap_or_default();
     routes.push(pb::Route {
         r#match: Some(pb_match(None)),
         action: Some(pb::RouteAction {
@@ -269,6 +255,150 @@ fn virtual_host(
         name: format!("{fqdn}:{}", sp.port),
         domains,
         routes,
+    }
+}
+
+/// The route's rules as routes; rules whose destinations do not resolve are
+/// skipped. Destinations default to port `port` when the service has it, else
+/// to the service's first port.
+fn rule_routes(
+    mesh: &Mesh,
+    tr: &Named<crd::TrafficRouteSpec>,
+    port: u16,
+    clusters: &BTreeSet<String>,
+) -> Vec<pb::Route> {
+    let mut routes = Vec::new();
+    for (i, rule) in tr.spec.http.iter().enumerate() {
+        match rule_action(mesh, &tr.namespace, rule, port, clusters) {
+            Ok(action) => {
+                let matches: Vec<Option<&crd::HttpMatch>> = if rule.matches.is_empty() {
+                    vec![None]
+                } else {
+                    rule.matches.iter().map(Some).collect()
+                };
+                for m in matches {
+                    routes.push(pb::Route {
+                        r#match: Some(pb_match(m)),
+                        action: Some(action.clone()),
+                    });
+                }
+            }
+            Err(e) => {
+                tracing::warn!(route = %format!("{}/{}", tr.namespace, tr.name), rule = i, "skipping rule: {e}")
+            }
+        }
+    }
+    routes
+}
+
+/// Whether `route` lists `gw` in its `gateways`.
+fn binds(route: &Named<crd::TrafficRouteSpec>, gw: &Named<crd::GatewaySpec>) -> bool {
+    route.spec.gateways.iter().any(|g| match g.split_once('/') {
+        Some((ns, name)) => ns == gw.namespace && name == gw.name,
+        None => route.namespace == gw.namespace && *g == gw.name,
+    })
+}
+
+/// Whether `gw` admits routes from namespace `ns`.
+fn admits(gw: &Named<crd::GatewaySpec>, ns: &str) -> bool {
+    ns == gw.namespace || gw.spec.route_namespaces.iter().any(|n| n == "*" || n == ns)
+}
+
+/// Whether a listener with `hosts` serves the route host `host` (both lowercase).
+fn serves(hosts: &[String], host: &str) -> bool {
+    hosts.is_empty()
+        || hosts.iter().any(|l| {
+            let l = l.to_ascii_lowercase();
+            l == "*"
+                || l == host
+                || l.strip_prefix('*').is_some_and(|suffix| {
+                    suffix.starts_with('.') && host.len() > suffix.len() && host.ends_with(suffix)
+                })
+        })
+}
+
+/// Listeners and route tables for a gateway proxy: one listener per port of the
+/// Gateways in its namespace that select it, in name order.
+fn gateway_config(
+    mesh: &Mesh,
+    namespace: &str,
+    labels: &Labels<String, String>,
+    clusters: &BTreeSet<String>,
+) -> (Vec<pb::Listener>, Vec<pb::RouteTable>) {
+    let mut listeners = Vec::new();
+    let mut tables = Vec::new();
+    let mut ports = BTreeSet::new();
+    let selected = mesh
+        .gateways
+        .iter()
+        .filter(|g| g.namespace == namespace && g.spec.selector.matches(labels));
+    for gw in selected {
+        let gw_name = format!("{}/{}", gw.namespace, gw.name);
+        for l in &gw.spec.listeners {
+            let tls_credential = match (l.protocol, &l.tls) {
+                (crd::GatewayProtocol::Http, _) => String::new(),
+                (crd::GatewayProtocol::Https, Some(t))
+                    if plexus_api::valid_credential_name(&t.credential_name) =>
+                {
+                    t.credential_name.clone()
+                }
+                (crd::GatewayProtocol::Https, _) => {
+                    tracing::warn!(gateway = %gw_name, listener = %l.name, "skipping HTTPS listener without a valid credential name");
+                    continue;
+                }
+            };
+            if l.port == 0 || !ports.insert(l.port) {
+                tracing::warn!(gateway = %gw_name, listener = %l.name, port = l.port, "skipping listener: port already in use");
+                continue;
+            }
+            let mut hosts = BTreeSet::new();
+            let mut virtual_hosts = Vec::new();
+            for tr in mesh
+                .routes
+                .iter()
+                .filter(|r| binds(r, gw) && admits(gw, &r.namespace))
+            {
+                for host in &tr.spec.hosts {
+                    let host = host.to_ascii_lowercase();
+                    if !serves(&l.hosts, &host) {
+                        continue;
+                    }
+                    if !hosts.insert(host.clone()) {
+                        tracing::warn!(gateway = %gw_name, route = %format!("{}/{}", tr.namespace, tr.name), %host, "skipping host: an earlier route serves it");
+                        continue;
+                    }
+                    virtual_hosts.push(pb::VirtualHost {
+                        name: host.clone(),
+                        domains: vec![host],
+                        routes: rule_routes(mesh, tr, 0, clusters),
+                    });
+                }
+            }
+            let route_table = gateway_route_table_name(l.port);
+            listeners.push(pb::Listener {
+                name: format!("{}/{}", gw.name, l.name),
+                address: "0.0.0.0".into(),
+                port: u32::from(l.port),
+                kind: Some(pb::listener::Kind::Gateway(pb::GatewayListener {
+                    route_table: route_table.clone(),
+                    tls_credential,
+                })),
+            });
+            tables.push(pb::RouteTable {
+                name: route_table,
+                virtual_hosts,
+            });
+        }
+    }
+    (listeners, tables)
+}
+
+/// Whether `node` is a gateway: its local proxy entry says so, or its bound pod
+/// is annotated as one.
+fn is_gateway(mesh: &Mesh, node: &pb::Node) -> bool {
+    match local_proxy(mesh, node) {
+        Some(p) => p.gateway,
+        None => bound_workload(mesh, node).is_some_and(|w| w.gateway),
     }
 }
 
@@ -503,8 +633,10 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
         }
     }
 
+    let gateway = is_gateway(mesh, node);
     let mut listeners = Vec::new();
-    if mesh.settings.capture {
+    // Without iptables, a gateway's inbound capture listener would forward to itself.
+    if mesh.settings.capture && !gateway {
         listeners.push(pb::Listener {
             name: "outbound".into(),
             address: "0.0.0.0".into(),
@@ -558,15 +690,22 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
         }
     }
 
+    let mut route_tables: Vec<pb::RouteTable> = tables
+        .into_iter()
+        .map(|(port, virtual_hosts)| pb::RouteTable {
+            name: route_table_name(port),
+            virtual_hosts,
+        })
+        .collect();
+    if gateway {
+        let (gw_listeners, gw_tables) = gateway_config(mesh, namespace, &labels, &names);
+        listeners.extend(gw_listeners);
+        route_tables.extend(gw_tables);
+    }
+
     pb::ProxyConfig {
         listeners,
-        route_tables: tables
-            .into_iter()
-            .map(|(port, virtual_hosts)| pb::RouteTable {
-                name: route_table_name(port),
-                virtual_hosts,
-            })
-            .collect(),
+        route_tables,
         clusters: clusters.into_values().collect(),
         outbound_services: outbound,
         mesh_endpoints: mesh_endpoints
@@ -964,6 +1103,213 @@ proxies:
             version(&sidecar),
             version(&proxy_config(&m, &node("web-1.demo", "demo")))
         );
+    }
+
+    fn listener_summary(cfg: &pb::ProxyConfig) -> Vec<(String, u32, String)> {
+        cfg.listeners
+            .iter()
+            .map(|l| {
+                let tls = match &l.kind {
+                    Some(pb::listener::Kind::Gateway(g)) => g.tls_credential.clone(),
+                    _ => "-".into(),
+                };
+                (l.name.clone(), l.port, tls)
+            })
+            .collect()
+    }
+
+    fn table<'a>(cfg: &'a pb::ProxyConfig, name: &str) -> &'a pb::RouteTable {
+        cfg.route_tables.iter().find(|t| t.name == name).unwrap()
+    }
+
+    fn hosts(t: &pb::RouteTable) -> Vec<&str> {
+        t.virtual_hosts.iter().map(|v| v.name.as_str()).collect()
+    }
+
+    fn first_cluster(r: &pb::Route) -> &str {
+        &r.action.as_ref().unwrap().clusters[0].cluster
+    }
+
+    const GATEWAY_MESH: &str = r#"
+settings: { capture: true }
+services:
+  - name: shop
+    namespace: demo
+    vip: 10.96.0.30
+    ports: [{ name: http, port: 9080, protocol: http }, { name: admin, port: 9090, protocol: http }]
+    endpoints: [{ address: 10.0.0.30, serviceAccount: shop, mesh: true }]
+workloads:
+  - { namespace: edge, name: ingress-1, serviceAccount: ingress, labels: { app: ingress }, gateway: true }
+  - { namespace: edge, name: app-1, serviceAccount: app, labels: { app: ingress } }
+"#;
+
+    /// Scenario: Gateway listeners and routes reach only gateway proxies
+    #[test]
+    fn gateway_listeners_and_routes_reach_only_gateway_proxies() {
+        let mut m: Mesh = serde_yaml::from_str(&format!(
+            r#"{GATEWAY_MESH}
+gateways:
+  - name: public
+    namespace: edge
+    spec:
+      selector: {{ matchLabels: {{ app: ingress }} }}
+      routeNamespaces: [demo]
+      listeners:
+        - {{ name: http, port: 8080, protocol: HTTP }}
+        - {{ name: https, port: 8443, protocol: HTTPS, hosts: ["*.example.com"], tls: {{ credentialName: shop-cert }} }}
+routes:
+  - name: shop
+    namespace: demo
+    spec:
+      hosts: [Shop.example.com, shop]
+      gateways: [edge/public]
+      http:
+        - matches: [{{ path: {{ prefix: /admin }} }}]
+          route: [{{ host: shop, port: 9090 }}]
+        - route: [{{ host: shop }}]
+"#
+        ))
+        .unwrap();
+        m.normalize();
+        let gw = proxy_config(&m, &node("ingress-1.edge", "edge"));
+        assert_eq!(
+            listener_summary(&gw),
+            [
+                ("public/http".into(), 8080, String::new()),
+                ("public/https".into(), 8443, "shop-cert".into())
+            ],
+            "gateway listeners and no capture listeners"
+        );
+        let plain = table(&gw, "gateway|8080");
+        assert_eq!(hosts(plain), ["shop.example.com", "shop"]);
+        let routes = &plain.virtual_hosts[0].routes;
+        assert_eq!(
+            routes.iter().map(first_cluster).collect::<Vec<_>>(),
+            [
+                "outbound|9090||shop.demo.svc.cluster.local",
+                "outbound|9080||shop.demo.svc.cluster.local"
+            ],
+            "destinations default to the service's first port"
+        );
+        assert_eq!(
+            hosts(table(&gw, "gateway|8443")),
+            ["shop.example.com"],
+            "the HTTPS listener serves only *.example.com"
+        );
+
+        let sidecar = proxy_config(&m, &node("app-1.edge", "edge"));
+        assert_eq!(
+            listener_summary(&sidecar),
+            [
+                ("outbound".into(), 15001, "-".into()),
+                ("inbound".into(), 15006, "-".into())
+            ],
+            "a sidecar with the selected labels gets no gateway listener"
+        );
+        let mesh_vh = &table(&sidecar, "outbound|9080").virtual_hosts[0];
+        assert_eq!(
+            mesh_vh.routes.len(),
+            1,
+            "the mesh ignores the gateway-bound route that names the service"
+        );
+        let spoof = pb::Node {
+            service_account: "app".into(),
+            ..node("ingress-1.edge", "edge")
+        };
+        assert!(
+            proxy_config(&m, &spoof)
+                .listeners
+                .iter()
+                .all(|l| !matches!(l.kind, Some(pb::listener::Kind::Gateway(_)))),
+            "a proxy cannot claim the gateway pod"
+        );
+        plexus_proxy::config::Config::try_from(gw).unwrap();
+    }
+
+    /// Scenario: Routes bind only where the Gateway admits them
+    #[test]
+    fn routes_bind_only_where_the_gateway_admits_them() {
+        let mut m: Mesh = serde_yaml::from_str(&format!(
+            r#"{GATEWAY_MESH}
+gateways:
+  - name: b-second
+    namespace: edge
+    spec:
+      selector: {{ matchLabels: {{ app: ingress }} }}
+      listeners:
+        - {{ name: taken, port: 8080, protocol: HTTP }}
+        - {{ name: extra, port: 8081, protocol: HTTP }}
+  - name: a-public
+    namespace: edge
+    spec:
+      selector: {{ matchLabels: {{ app: ingress }} }}
+      routeNamespaces: [demo]
+      listeners:
+        - {{ name: http, port: 8080, protocol: HTTP, hosts: [shop.example.com, "*.example.org"] }}
+        - {{ name: no-cert, port: 8443, protocol: HTTPS }}
+        - {{ name: bad-cert, port: 8444, protocol: HTTPS, tls: {{ credentialName: ../etc }} }}
+routes:
+  - name: a-first
+    namespace: demo
+    spec:
+      hosts: [shop.example.com, api.example.org, blocked.example.net]
+      gateways: [edge/a-public]
+      http: [{{ route: [{{ host: shop }}] }}]
+  - name: b-dup
+    namespace: demo
+    spec:
+      hosts: [shop.example.com, dup.example.org]
+      gateways: [edge/a-public]
+      http: [{{ route: [{{ host: shop, port: 9090 }}] }}]
+  - name: c-other
+    namespace: team
+    spec:
+      hosts: [other.example.org]
+      gateways: [edge/a-public]
+      http: [{{ route: [{{ host: shop.demo }}] }}]
+  - name: d-local
+    namespace: edge
+    spec:
+      hosts: [local.example.org]
+      gateways: [a-public]
+      http: [{{ route: [{{ host: shop.demo }}] }}]
+  - name: e-wrong-ns
+    namespace: demo
+    spec:
+      hosts: [short.example.org]
+      gateways: [a-public]
+      http: [{{ route: [{{ host: shop }}] }}]
+"#
+        ))
+        .unwrap();
+        m.normalize();
+        let gw = proxy_config(&m, &node("ingress-1.edge", "edge"));
+        assert_eq!(
+            listener_summary(&gw),
+            [
+                ("a-public/http".into(), 8080, String::new()),
+                ("b-second/extra".into(), 8081, String::new())
+            ],
+            "HTTPS without a valid credential and a taken port are skipped"
+        );
+        let t = table(&gw, "gateway|8080");
+        assert_eq!(
+            hosts(t),
+            [
+                "shop.example.com",
+                "api.example.org",
+                "dup.example.org",
+                "local.example.org"
+            ],
+            "listener hosts, admitted namespaces and the gateway's own namespace"
+        );
+        assert_eq!(
+            first_cluster(&t.virtual_hosts[0].routes[0]),
+            "outbound|9080||shop.demo.svc.cluster.local",
+            "the first route keeps a shared host"
+        );
+        assert!(table(&gw, "gateway|8081").virtual_hosts.is_empty());
+        plexus_proxy::config::Config::try_from(gw).unwrap();
     }
 
     #[test]

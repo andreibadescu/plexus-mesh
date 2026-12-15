@@ -22,6 +22,14 @@ spec:
           spec:
             description: Routing rules for traffic to one or more services.
             properties:
+              gateways:
+                description: |-
+                  Gateways that serve this route: `name` (in this namespace) or
+                  `namespace/name`. With gateways, `hosts` are the host names clients use at
+                  those gateways, and the route no longer applies inside the mesh.
+                items:
+                  type: string
+                type: array
               hosts:
                 description: 'Services this route applies to: `name`, `name.namespace` or the full DNS name.'
                 items:
@@ -432,6 +440,97 @@ spec:
         required:
         - spec
         title: JwtPolicy
+        type: object
+    served: true
+    storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gateways.mesh.plexus.dev
+spec:
+  group: mesh.plexus.dev
+  names:
+    kind: Gateway
+    plural: gateways
+    shortNames:
+    - gw
+    singular: gateway
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for GatewaySpec via `CustomResource`
+        properties:
+          spec:
+            description: Listeners on gateway pods, which take requests from outside the mesh.
+            properties:
+              listeners:
+                default: []
+                items:
+                  properties:
+                    hosts:
+                      description: 'Host names served: exact, `*.suffix` or `*`. Empty serves every host.'
+                      items:
+                        type: string
+                      type: array
+                    name:
+                      type: string
+                    port:
+                      description: |-
+                        Port on the gateway pod. One listener per port: a later Gateway's listener
+                        on a port already in use is skipped.
+                      format: uint16
+                      maximum: 65535.0
+                      minimum: 1.0
+                      type: integer
+                    protocol:
+                      default: HTTP
+                      enum:
+                      - HTTP
+                      - HTTPS
+                      type: string
+                    tls:
+                      description: Required for HTTPS.
+                      nullable: true
+                      properties:
+                        credentialName:
+                          description: |-
+                            Directory under the gateway proxy's certificate directory
+                            (`/etc/plexus/certs`) that holds `tls.crt` and `tls.key`: mount the TLS
+                            Secret there. Lowercase letters, digits, `-` and `.`.
+                          type: string
+                      required:
+                      - credentialName
+                      type: object
+                  required:
+                  - name
+                  - port
+                  type: object
+                type: array
+              routeNamespaces:
+                description: |-
+                  Namespaces whose TrafficRoutes may bind to this Gateway; `*` admits every
+                  namespace. Empty admits this namespace only.
+                items:
+                  type: string
+                type: array
+              selector:
+                default: {}
+                description: |-
+                  Gateway pods (annotated `plexus.dev/inject: gateway`) in this namespace
+                  with all of these labels.
+                properties:
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                type: object
+            type: object
+        required:
+        - spec
+        title: Gateway
         type: object
     served: true
     storage: true

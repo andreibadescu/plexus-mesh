@@ -14,7 +14,7 @@ use kube::{Api, Client, Resource, ResourceExt};
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, watch};
 
-use crate::crd::{AccessPolicy, DestinationPolicy, JwtPolicy, MtlsPolicy, TrafficRoute};
+use crate::crd::{AccessPolicy, DestinationPolicy, Gateway, JwtPolicy, MtlsPolicy, TrafficRoute};
 use crate::model::{
     AppProtocol, Endpoint, Mesh, MeshSettings, Named, Service, ServicePort, Workload,
 };
@@ -54,6 +54,18 @@ pub fn has_sidecar(pod: &Pod) -> bool {
     })
 }
 
+/// Value of the `plexus.dev/inject` annotation for gateway pods.
+pub const GATEWAY_INJECTION: &str = "gateway";
+
+/// A pod that runs a gateway proxy: annotated `plexus.dev/inject: gateway`, with
+/// a `plexus-proxy` container.
+pub fn is_gateway(pod: &Pod) -> bool {
+    pod.annotations()
+        .get(crate::inject::INJECT_ANNOTATION)
+        .is_some_and(|v| v == GATEWAY_INJECTION)
+        && has_sidecar(pod)
+}
+
 /// A snapshot of the watched Kubernetes objects.
 #[derive(Debug, Default)]
 pub struct Objects {
@@ -65,6 +77,7 @@ pub struct Objects {
     pub access_policies: Vec<Arc<AccessPolicy>>,
     pub mtls_policies: Vec<Arc<MtlsPolicy>>,
     pub jwt_policies: Vec<Arc<JwtPolicy>>,
+    pub gateways: Vec<Arc<Gateway>>,
 }
 
 fn named<K: Resource, S>(objects: &[Arc<K>], spec: impl Fn(&K) -> S) -> Vec<Named<S>> {
@@ -160,7 +173,8 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                             .clone()
                             .unwrap_or_else(|| "default".into())
                     }),
-                    mesh: pod.is_some_and(|p| has_sidecar(p)),
+                    // Gateway listeners serve edge traffic, not mesh mTLS.
+                    mesh: pod.is_some_and(|p| has_sidecar(p) && !is_gateway(p)),
                 });
             }
         }
@@ -181,6 +195,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
         access_policies: named(&o.access_policies, |p| p.spec.clone()),
         mtls_policies: named(&o.mtls_policies, |p| p.spec.clone()),
         jwt_policies: named(&o.jwt_policies, |p| p.spec.clone()),
+        gateways: named(&o.gateways, |g| g.spec.clone()),
         workloads: pods
             .iter()
             .filter(|p| has_sidecar(p))
@@ -198,6 +213,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                     .as_ref()
                     .and_then(|s| s.pod_ip.as_deref())
                     .and_then(|ip| ip.parse().ok()),
+                gateway: is_gateway(p),
             })
             .collect(),
     };
@@ -214,6 +230,7 @@ struct Stores {
     access_policies: Store<AccessPolicy>,
     mtls_policies: Store<MtlsPolicy>,
     jwt_policies: Store<JwtPolicy>,
+    gateways: Store<Gateway>,
 }
 
 impl Stores {
@@ -227,6 +244,7 @@ impl Stores {
             access_policies: self.access_policies.state(),
             mtls_policies: self.mtls_policies.state(),
             jwt_policies: self.jwt_policies.state(),
+            gateways: self.gateways.state(),
         }
     }
 }
@@ -257,7 +275,9 @@ pub async fn run(
     let (mtls_policies, w) = reflector::store();
     watch_into(Api::<MtlsPolicy>::all(client.clone()), w, notify.clone());
     let (jwt_policies, w) = reflector::store();
-    watch_into(Api::<JwtPolicy>::all(client), w, notify.clone());
+    watch_into(Api::<JwtPolicy>::all(client.clone()), w, notify.clone());
+    let (gateways, w) = reflector::store();
+    watch_into(Api::<Gateway>::all(client), w, notify.clone());
     let stores = Stores {
         services,
         slices,
@@ -267,6 +287,7 @@ pub async fn run(
         access_policies,
         mtls_policies,
         jwt_policies,
+        gateways,
     };
     stores.services.wait_until_ready().await?;
     stores.slices.wait_until_ready().await?;
@@ -276,6 +297,7 @@ pub async fn run(
     stores.access_policies.wait_until_ready().await?;
     stores.mtls_policies.wait_until_ready().await?;
     stores.jwt_policies.wait_until_ready().await?;
+    stores.gateways.wait_until_ready().await?;
     tracing::info!("kubernetes caches synced");
     loop {
         let mesh = build_mesh(&settings, &stores.snapshot());
@@ -366,6 +388,69 @@ mod tests {
             mesh.mtls_policies[0].spec.mode,
             crate::model::MtlsMode::Strict
         );
+    }
+
+    /// Scenario: Gateway objects and gateway pods build the model
+    #[test]
+    fn gateways_and_gateway_pods_build_the_model() {
+        let objects = Objects {
+            services: vec![obj(serde_json::json!({
+                "metadata": { "name": "ingress", "namespace": "edge" },
+                "spec": { "clusterIP": "10.96.0.20", "ports": [
+                    { "name": "http", "port": 80 }, { "name": "https", "port": 443 }
+                ] }
+            }))],
+            slices: vec![obj(serde_json::json!({
+                "metadata": { "name": "ingress-x", "namespace": "edge", "labels": { "kubernetes.io/service-name": "ingress" } },
+                "addressType": "IPv4",
+                "ports": [{ "name": "http", "port": 8080 }, { "name": "https", "port": 8443 }],
+                "endpoints": [{ "addresses": ["10.244.0.20"], "conditions": { "ready": true }, "targetRef": { "kind": "Pod", "name": "ingress-1" } }]
+            }))],
+            pods: vec![obj(serde_json::json!({
+                "metadata": { "name": "ingress-1", "namespace": "edge", "labels": { "app": "ingress" },
+                              "annotations": { "plexus.dev/inject": "gateway" } },
+                "spec": { "serviceAccountName": "ingress", "containers": [{ "name": PROXY_CONTAINER }] },
+                "status": { "podIP": "10.244.0.20" }
+            }))],
+            gateways: vec![obj(serde_json::json!({
+                "apiVersion": "mesh.plexus.dev/v1alpha1", "kind": "Gateway",
+                "metadata": { "name": "public", "namespace": "edge" },
+                "spec": {
+                    "selector": { "matchLabels": { "app": "ingress" } },
+                    "routeNamespaces": ["demo"],
+                    "listeners": [
+                        { "name": "http", "port": 8080, "protocol": "HTTP", "hosts": ["shop.example.com"] },
+                        { "name": "https", "port": 8443, "protocol": "HTTPS", "tls": { "credentialName": "shop-cert" } }
+                    ]
+                }
+            }))],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let gw = &mesh.gateways[0];
+        assert_eq!(
+            (gw.namespace.as_str(), gw.name.as_str()),
+            ("edge", "public")
+        );
+        assert_eq!(gw.spec.selector.match_labels["app"], "ingress");
+        assert_eq!(gw.spec.route_namespaces, ["demo"]);
+        assert_eq!(gw.spec.listeners[0].hosts, ["shop.example.com"]);
+        assert_eq!(
+            gw.spec.listeners[1].protocol,
+            crate::crd::GatewayProtocol::Https
+        );
+        assert_eq!(
+            gw.spec.listeners[1].tls.as_ref().unwrap().credential_name,
+            "shop-cert"
+        );
+        assert_eq!(mesh.workloads.len(), 1);
+        assert!(mesh.workloads[0].gateway, "the annotated pod is a gateway");
+        let svc = &mesh.services[0];
+        assert!(
+            !svc.endpoints[0].mesh,
+            "gateway pods are not mesh endpoints"
+        );
+        assert_eq!(svc.ports[1].protocol, AppProtocol::Tcp, "https is TCP");
     }
 
     /// Scenario: JwtPolicy objects and pod addresses build the model

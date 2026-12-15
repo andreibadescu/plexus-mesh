@@ -1,6 +1,7 @@
 //! HTTP request handling: routing, retries, timeouts and local replies.
 
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -33,6 +34,48 @@ const REQUEST_ID: &str = "x-request-id";
 pub struct HttpCtx {
     pub listener: String,
     pub route_table: String,
+    /// Set on gateway listeners, whose requests come from outside the mesh.
+    pub edge: Option<Edge>,
+}
+
+/// Where an edge request arrived.
+#[derive(Debug, Clone, Copy)]
+pub struct Edge {
+    /// The listener port, as access policies see it.
+    pub port: u16,
+    /// Appended to `x-forwarded-for`.
+    pub client: IpAddr,
+    pub https: bool,
+}
+
+const FORWARDED_FOR: &str = "x-forwarded-for";
+const FORWARDED_PROTO: &str = "x-forwarded-proto";
+
+/// Use the normalized path for routing and forwarding, and record the client
+/// in the forwarded headers.
+fn prepare_edge_request<B>(req: &mut Request<B>, path: &str, edge: Edge) -> Result<(), ()> {
+    let path_and_query = match req.uri().query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_owned(),
+    };
+    let mut parts = req.uri().clone().into_parts();
+    parts.path_and_query = Some(path_and_query.parse().map_err(|_| ())?);
+    *req.uri_mut() = Uri::from_parts(parts).map_err(|_| ())?;
+    let headers = req.headers_mut();
+    let mut chain: Vec<String> = headers
+        .get_all(FORWARDED_FOR)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .collect();
+    chain.push(edge.client.to_string());
+    let chain = HeaderValue::from_str(&chain.join(", ")).map_err(|_| ())?;
+    headers.insert(FORWARDED_FOR, chain);
+    headers.insert(
+        FORWARDED_PROTO,
+        HeaderValue::from_static(if edge.https { "https" } else { "http" }),
+    );
+    Ok(())
 }
 
 /// Serve HTTP/1.1 or h2c on one downstream connection.
@@ -192,10 +235,28 @@ pub async fn handle(
 async fn route_and_forward(
     state: &Arc<ProxyState>,
     ctx: &HttpCtx,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
 ) -> (String, Response<Body>) {
     let snapshot = state.config.load_full();
     let none = String::new;
+    if let Some(edge) = ctx.edge {
+        let caller = crate::inbound_http::Caller {
+            listener: &ctx.listener,
+            peer: None,
+            port: edge.port,
+        };
+        let path = match crate::inbound_http::check_request(state, &snapshot.inbound, &caller, &req)
+        {
+            Ok(path) => path,
+            Err(resp) => return (none(), resp),
+        };
+        if prepare_edge_request(&mut req, &path, edge).is_err() {
+            return (
+                none(),
+                local_reply(StatusCode::BAD_REQUEST, "invalid request target"),
+            );
+        }
+    }
     let Some(table) = snapshot.route_tables.get(&ctx.route_table) else {
         return (none(), local_reply(StatusCode::NOT_FOUND, "no route table"));
     };

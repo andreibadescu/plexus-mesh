@@ -5,6 +5,7 @@ pub mod authz;
 pub mod cluster;
 pub mod config;
 pub mod control;
+pub mod gateway;
 pub mod http;
 pub mod inbound;
 pub mod inbound_http;
@@ -16,6 +17,7 @@ pub mod router;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -29,8 +31,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::cluster::ClusterManager;
-use crate::config::{Config, ListenerCfg};
+use crate::config::{Config, ListenerCfg, ListenerKind};
 pub use crate::control::TokenSource;
+use crate::gateway::TlsCredential;
 use crate::metrics::Metrics;
 
 struct Running {
@@ -49,13 +52,17 @@ pub struct ProxyState {
     listeners: tokio::sync::Mutex<HashMap<SocketAddr, Running>>,
     /// Client TLS configs by allowed identities; the certificate is read per handshake.
     client_tls: std::sync::Mutex<HashMap<Vec<String>, Arc<rustls::ClientConfig>>>,
+    /// Where gateway TLS credentials are read from.
+    cert_dir: PathBuf,
+    /// Gateway TLS credentials of the applied config, by name.
+    credentials: std::sync::Mutex<HashMap<String, Arc<TlsCredential>>>,
     /// Bumped after every applied config, so open connections can re-check policy.
     config_changes: tokio::sync::watch::Sender<u64>,
     ready: AtomicBool,
 }
 
 impl ProxyState {
-    pub fn new(certs: Arc<CertStore>) -> Result<Arc<Self>> {
+    pub fn new(certs: Arc<CertStore>, cert_dir: PathBuf) -> Result<Arc<Self>> {
         let metrics = Arc::new(Metrics::default());
         Ok(Arc::new(Self {
             config: ArcSwap::from_pointee(Config::default()),
@@ -66,6 +73,8 @@ impl ProxyState {
             certs,
             listeners: tokio::sync::Mutex::new(HashMap::new()),
             client_tls: std::sync::Mutex::new(HashMap::new()),
+            cert_dir,
+            credentials: std::sync::Mutex::new(HashMap::new()),
             config_changes: tokio::sync::watch::channel(0).0,
             ready: AtomicBool::new(false),
         }))
@@ -85,6 +94,45 @@ impl ProxyState {
         Ok(c)
     }
 
+    /// A gateway TLS credential of the applied config.
+    pub fn credential(&self, name: &str) -> Option<Arc<TlsCredential>> {
+        self.credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    /// The credentials `cfg` uses: those already loaded, and new ones read now.
+    fn prepare_credentials(&self, cfg: &Config) -> Result<HashMap<String, Arc<TlsCredential>>> {
+        let current = self
+            .credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut wanted = HashMap::new();
+        for l in &cfg.listeners {
+            let ListenerKind::Gateway {
+                tls: Some(name), ..
+            } = &l.kind
+            else {
+                continue;
+            };
+            if wanted.contains_key(name) {
+                continue;
+            }
+            let credential = match current.get(name) {
+                Some(c) => c.clone(),
+                None => Arc::new(
+                    TlsCredential::load(&self.cert_dir, name)
+                        .with_context(|| format!("listener {}: TLS credential {name}", l.name))?,
+                ),
+            };
+            wanted.insert(name.clone(), credential);
+        }
+        Ok(wanted)
+    }
+
     /// Notified after every applied config.
     pub fn config_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.config_changes.subscribe()
@@ -99,6 +147,7 @@ impl ProxyState {
     pub async fn apply(self: &Arc<Self>, version: &str, cfg: Config) -> Result<()> {
         let mut running = self.listeners.lock().await;
         let prepared = self.clusters.prepare(&cfg.clusters)?;
+        let credentials = self.prepare_credentials(&cfg)?;
         let mut bound = Vec::new();
         for l in &cfg.listeners {
             if !running.contains_key(&l.addr) {
@@ -110,6 +159,10 @@ impl ProxyState {
         }
 
         self.clusters.publish(prepared);
+        *self
+            .credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = credentials;
         let wanted: HashSet<SocketAddr> = cfg.listeners.iter().map(|l| l.addr).collect();
         for l in &cfg.listeners {
             if let Some(r) = running.get(&l.addr) {
@@ -162,13 +215,15 @@ pub struct ProxyOptions {
     pub drain: Duration,
     /// Application probes served on the health port (`/app-health/...`).
     pub app_probes: admin::AppProbes,
+    /// Gateway TLS credentials are read from `<cert_dir>/<name>/tls.{crt,key}`.
+    pub cert_dir: PathBuf,
 }
 
 /// Run a proxy until `shutdown` resolves.
 pub async fn run(opts: ProxyOptions, shutdown: impl Future<Output = ()>) -> Result<()> {
     let certs = CertStore::new(&opts.trust_domain);
     certs.set_trust_bundle(&opts.ca_root_pem)?;
-    let state = ProxyState::new(certs)?;
+    let state = ProxyState::new(certs, opts.cert_dir.clone())?;
 
     let mut tasks = vec![tokio::spawn(admin::serve(
         state.clone(),

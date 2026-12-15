@@ -7,7 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::crd::{
-    AccessPolicySpec, DestinationPolicySpec, JwtPolicySpec, MtlsPolicySpec, TrafficRouteSpec,
+    AccessPolicySpec, DestinationPolicySpec, GatewaySpec, JwtPolicySpec, MtlsPolicySpec,
+    TrafficRouteSpec,
 };
 
 #[derive(
@@ -57,11 +58,14 @@ impl AppProtocol {
         self != Self::Tcp
     }
 
-    /// Detects the protocol from `appProtocol` or the port name prefix.
+    /// Detects the protocol from `appProtocol` or the port name prefix. HTTPS is
+    /// TLS to the proxy, so it is TCP.
     pub fn detect(app_protocol: Option<&str>, port_name: &str) -> Self {
         let p = app_protocol.unwrap_or(port_name).to_ascii_lowercase();
         if p.starts_with("http2") || p.starts_with("grpc") || p.starts_with("kubernetes.io/h2c") {
             Self::Http2
+        } else if p.starts_with("https") {
+            Self::Tcp
         } else if p.starts_with("http") {
             Self::Http
         } else {
@@ -155,6 +159,9 @@ pub struct LocalProxy {
     /// When set, only a proxy authenticated as this service account gets this entry.
     #[serde(default)]
     pub service_account: Option<String>,
+    /// A gateway gets the listeners of the Gateways that select it.
+    #[serde(default)]
+    pub gateway: bool,
     #[serde(default)]
     pub listeners: Vec<LocalListener>,
     #[serde(default)]
@@ -216,6 +223,8 @@ pub struct Mesh {
     pub mtls_policies: Vec<Named<MtlsPolicySpec>>,
     #[serde(default)]
     pub jwt_policies: Vec<Named<JwtPolicySpec>>,
+    #[serde(default)]
+    pub gateways: Vec<Named<GatewaySpec>>,
     /// Meshed pods and their labels (filled by the Kubernetes source).
     #[serde(default)]
     pub workloads: Vec<Workload>,
@@ -235,6 +244,9 @@ pub struct Workload {
     /// The pod's IP address, to find the Service ports that target it.
     #[serde(default)]
     pub address: Option<IpAddr>,
+    /// The pod runs a gateway proxy (annotation `plexus.dev/inject: gateway`).
+    #[serde(default)]
+    pub gateway: bool,
 }
 
 impl Mesh {
@@ -276,6 +288,8 @@ impl Mesh {
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.jwt_policies
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        self.gateways
+            .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.workloads
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     }
@@ -312,8 +326,10 @@ mod tests {
         assert!(parse_duration("3d").is_err());
     }
 
+    /// Scenario: Ports named https are treated as TCP
     #[test]
     fn protocol_detection() {
+        assert_eq!(AppProtocol::detect(None, "http"), AppProtocol::Http);
         assert_eq!(AppProtocol::detect(None, "http-web"), AppProtocol::Http);
         assert_eq!(AppProtocol::detect(None, "grpc"), AppProtocol::Http2);
         assert_eq!(
@@ -321,6 +337,9 @@ mod tests {
             AppProtocol::Http2
         );
         assert_eq!(AppProtocol::detect(None, "redis"), AppProtocol::Tcp);
+        assert_eq!(AppProtocol::detect(None, "https"), AppProtocol::Tcp);
+        assert_eq!(AppProtocol::detect(None, "https-web"), AppProtocol::Tcp);
+        assert_eq!(AppProtocol::detect(Some("https"), "http"), AppProtocol::Tcp);
     }
 
     #[test]
