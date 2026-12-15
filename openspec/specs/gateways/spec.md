@@ -2,10 +2,11 @@
 
 ## Purpose
 
-How clients outside the mesh reach mesh services: Gateway objects give gateway proxies
-HTTP and HTTPS listeners, bound TrafficRoutes route their requests by host and path to
-mesh services over mTLS, and the access policies that select the gateway check each
-request at the edge.
+How traffic enters and leaves the mesh through gateway proxies: Gateway objects give
+gateway proxies HTTP and HTTPS listeners, bound TrafficRoutes route their requests by
+host and path to mesh services over mTLS, and the access policies that select the
+gateway check each request at the edge; EGRESS listeners tunnel sidecars' connections
+to the external hosts that ExternalServices register.
 
 ## Requirements
 

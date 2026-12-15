@@ -312,6 +312,101 @@ async fn egress_gateway_refuses_other_tunnels() {
     assert!(matches!(after, Ok(Err(_))), "the tunnel was closed");
 }
 
+/// Scenario: Idle egress tunnels are closed
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_egress_tunnels_are_closed() {
+    let s = Setup::new().await;
+    let mesh = Mesh::start(&s.yaml(CLIENT_RULE, "")).await;
+    let mut opts = mesh.proxy_options(
+        "egress",
+        "egress",
+        "egress-token",
+        Duration::from_secs(3600),
+    );
+    opts.gateway_limits.tunnel_idle_timeout = Some(Duration::from_secs(1));
+    let gateway = Proxy::spawn(opts);
+    let client = Proxy::spawn(mesh.proxy_options(
+        "client",
+        "demo",
+        "client-token",
+        Duration::from_secs(3600),
+    ));
+    gateway.wait_ready().await;
+    client.wait_ready().await;
+    let host = format!("{API}:{}", s.http.addr.port());
+
+    // The silent tunnel answers one request, then moves no bytes.
+    let mut silent = TcpStream::connect(local(s.client_http)).await.unwrap();
+    silent
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let watch_silent = tokio::spawn(async move {
+        let mut reply = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let mut last = tokio::time::Instant::now();
+        let read = async {
+            loop {
+                match silent.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        reply.extend_from_slice(&chunk[..n]);
+                        last = tokio::time::Instant::now();
+                    }
+                }
+            }
+        };
+        let closed = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .is_ok();
+        (
+            String::from_utf8_lossy(&reply).into_owned(),
+            closed,
+            last.elapsed(),
+        )
+    });
+
+    let mut busy = KeepAlive::connect(local(s.client_http)).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let mut answered = 0;
+    while started.elapsed() < Duration::from_millis(2500) {
+        let r = busy.get(&host, "/").await.unwrap();
+        assert_eq!((r.status, r.body.as_str()), (200, "external"));
+        answered += 1;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let r = busy.get(&host, "/").await.unwrap();
+    println!(
+        "busy tunnel: {answered} answers in {:?}, then {}",
+        started.elapsed(),
+        r.status
+    );
+    assert_eq!(r.status, 200);
+
+    let (reply, closed, after) = watch_silent.await.unwrap();
+    println!(
+        "silent tunnel: {:?}, closed {closed} {after:?} after its last bytes",
+        reply.lines().next()
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(closed, "the silent tunnel was closed");
+    assert!(
+        after >= Duration::from_millis(900) && after < Duration::from_millis(2500),
+        "{after:?}"
+    );
+    // Each tunnel came over its own mesh mTLS connection.
+    let handshakes = metric(
+        &gateway.metrics().await,
+        &[
+            "plexus_tls_handshakes_total",
+            "listener=\"egress/tunnels\"",
+            "group=\"X25519MLKEM768\"",
+        ],
+    );
+    println!("gateway handshakes on egress/tunnels: {handshakes:?}");
+    assert_eq!(handshakes, Some(2.0));
+}
+
 /// Scenario: External services without a gateway are reached directly
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_services_without_a_gateway_are_reached_directly() {

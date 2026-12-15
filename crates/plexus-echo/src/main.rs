@@ -66,6 +66,7 @@ fn parse_header(s: &str) -> Result<(String, String), String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    plexus_identity::install_default_provider();
     match Cli::parse().command {
         Command::Serve {
             addr,

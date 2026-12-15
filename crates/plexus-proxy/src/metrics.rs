@@ -38,6 +38,13 @@ pub struct ListenerLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct TlsLabels {
+    pub listener: String,
+    /// Key exchange group, such as `X25519MLKEM768`.
+    pub group: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct ExternalLabels {
     pub listener: String,
     /// `host:port`.
@@ -64,6 +71,7 @@ pub struct Metrics {
     pub overflow: Family<OverflowLabels, Counter>,
     pub ejections: Family<ClusterLabels, Counter>,
     pub tcp_connections: Family<TcpLabels, Counter>,
+    pub tls_handshakes: Family<TlsLabels, Counter>,
     pub authz_denied: Family<ListenerLabels, Counter>,
     pub jwt_rejected: Family<ListenerLabels, Counter>,
     pub connections_overflow: Family<ListenerLabels, Counter>,
@@ -87,6 +95,7 @@ impl Default for Metrics {
         let overflow = Family::<OverflowLabels, Counter>::default();
         let ejections = Family::<ClusterLabels, Counter>::default();
         let tcp_connections = Family::<TcpLabels, Counter>::default();
+        let tls_handshakes = Family::<TlsLabels, Counter>::default();
         let authz_denied = Family::<ListenerLabels, Counter>::default();
         let jwt_rejected = Family::<ListenerLabels, Counter>::default();
         let connections_overflow = Family::<ListenerLabels, Counter>::default();
@@ -124,6 +133,11 @@ impl Default for Metrics {
             "plexus_tcp_connections",
             "Accepted TCP connections by listener and peer identity",
             tcp_connections.clone(),
+        );
+        registry.register(
+            "plexus_tls_handshakes",
+            "TLS handshakes accepted by listener and key exchange group",
+            tls_handshakes.clone(),
         );
         registry.register(
             "plexus_authz_denied",
@@ -173,6 +187,7 @@ impl Default for Metrics {
             overflow,
             ejections,
             tcp_connections,
+            tls_handshakes,
             authz_denied,
             jwt_rejected,
             connections_overflow,
@@ -191,6 +206,16 @@ impl Metrics {
         // Writing to a String cannot fail.
         let _ = prometheus_client::encoding::text::encode(&mut out, &self.registry);
         out
+    }
+
+    /// Count a TLS handshake accepted on `listener`.
+    pub fn handshake(&self, listener: &str, conn: &rustls::CommonState) {
+        self.tls_handshakes
+            .get_or_create(&TlsLabels {
+                listener: listener.to_owned(),
+                group: plexus_identity::key_exchange_group(conn).to_owned(),
+            })
+            .inc();
     }
 
     pub fn set_version(&self, version: &str) {

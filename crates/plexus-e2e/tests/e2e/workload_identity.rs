@@ -141,6 +141,52 @@ async fn proxies_use_mtls_with_verified_identities() {
     assert!(seen.is_some_and(|n| n >= 1.0), "{m}");
 }
 
+/// Scenario: Control plane connections negotiate hybrid post-quantum key exchange
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_plane_connections_negotiate_hybrid_post_quantum_key_exchange() {
+    let mesh = Mesh::start("services: []\n").await;
+    let addr = local(mesh.grpc_port);
+    let hybrid = negotiated_group(
+        addr,
+        "localhost",
+        &mesh.root_pem,
+        plexus_identity::provider(),
+    )
+    .await
+    .unwrap();
+    let classical = negotiated_group(addr, "localhost", &mesh.root_pem, classical_provider())
+        .await
+        .unwrap();
+    println!("control plane: default groups {hybrid}, X25519 only {classical}");
+    assert_eq!((hybrid, classical), ("X25519MLKEM768", "X25519"));
+    let (_key, csr) = plexus_identity::generate_csr(&[]).unwrap();
+    assert!(sign(&mesh, "client-token", csr).await.is_ok());
+}
+
+/// Scenario: Proxies count accepted handshakes by key exchange group
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxies_count_accepted_handshakes_by_key_exchange_group() {
+    let srv = server().await;
+    let listen = free_port();
+    let mesh = Mesh::start(&mtls_yaml("STRICT", &srv, listen)).await;
+    let api = mesh.proxy("api", "api-token").await;
+    let _client = mesh.proxy("client", "client-token").await;
+    let r = plexus_echo::get(local(listen), "api.demo:8080", "/", &[])
+        .await
+        .unwrap();
+    assert_eq!((r.status, r.body.as_str()), (200, "api"));
+    let m = api.metrics().await;
+    let lines: Vec<&str> = m
+        .lines()
+        .filter(|l| l.starts_with("plexus_tls_handshakes_total"))
+        .collect();
+    println!("{lines:#?}");
+    assert_eq!(
+        lines,
+        ["plexus_tls_handshakes_total{listener=\"inbound\",group=\"X25519MLKEM768\"} 1"]
+    );
+}
+
 /// Scenario: Wrong peer identity is rejected
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrong_peer_identity_is_rejected() {

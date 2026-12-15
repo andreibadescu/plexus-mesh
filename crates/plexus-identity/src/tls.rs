@@ -23,17 +23,36 @@ use crate::{SpiffeId, uri_sans};
 /// ALPN protocol that marks mesh mTLS between proxies.
 pub const MESH_ALPN: &[u8] = b"plexus-mesh";
 
-/// The process-wide rustls crypto provider (ring).
-///
-/// rustls deprecates ring for lacking post-quantum key exchange. ring keeps the
-/// static musl builds free of the aws-lc C toolchain; moving to aws-lc-rs for
-/// hybrid key exchange is a follow-up.
-#[allow(deprecated)]
+/// The process-wide rustls crypto provider: aws-lc-rs, whose key exchange
+/// prefers the hybrid post-quantum group X25519MLKEM768 and falls back to
+/// classical groups for peers that do not offer it.
 pub fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER
-        .get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
+        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .clone()
+}
+
+/// Make [`provider`] the process default, which libraries that build their
+/// own TLS configs (the gRPC and Kubernetes clients) use. Call once at start.
+pub fn install_default_provider() {
+    // Fails only if a default is already installed, which is then kept.
+    let _ = CryptoProvider::install_default(provider().as_ref().clone());
+}
+
+/// Name of the key exchange group a TLS connection negotiated, such as
+/// `X25519MLKEM768`, or `unknown`.
+pub fn key_exchange_group(conn: &rustls::CommonState) -> &'static str {
+    match conn.negotiated_key_exchange_group().map(|g| g.name()) {
+        Some(rustls::NamedGroup::X25519MLKEM768) => "X25519MLKEM768",
+        Some(rustls::NamedGroup::X25519) => "X25519",
+        Some(rustls::NamedGroup::secp256r1) => "secp256r1",
+        Some(rustls::NamedGroup::secp384r1) => "secp384r1",
+        Some(rustls::NamedGroup::secp521r1) => "secp521r1",
+        Some(rustls::NamedGroup::MLKEM768) => "MLKEM768",
+        Some(rustls::NamedGroup::secp256r1MLKEM768) => "secp256r1MLKEM768",
+        _ => "unknown",
+    }
 }
 
 /// Parse every certificate in a PEM string.
@@ -349,7 +368,15 @@ impl ClientCertVerifier for SpiffeClientVerifier {
 
 /// TLS 1.3 client config for calling a mesh endpoint that must present one of `expected`.
 pub fn client_config(store: &Arc<CertStore>, expected: Vec<String>) -> Result<Arc<ClientConfig>> {
-    let mut cfg = ClientConfig::builder_with_provider(provider())
+    client_config_with(store, expected, provider())
+}
+
+fn client_config_with(
+    store: &Arc<CertStore>,
+    expected: Vec<String>,
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<ClientConfig>> {
+    let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SpiffeServerVerifier {
@@ -398,21 +425,31 @@ mod tests {
         store
     }
 
-    async fn handshake(
-        client: &Arc<CertStore>,
+    /// What a completed handshake looked like from each side.
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        /// The client's SPIFFE ID as the server saw it.
+        client_identity: String,
+        /// The server's SPIFFE ID as the client saw it.
+        server_identity: String,
+        client_group: &'static str,
+        server_group: &'static str,
+    }
+
+    async fn handshake_with(
+        client: Arc<ClientConfig>,
         server: &Arc<CertStore>,
-        expected: &str,
-    ) -> Result<String, String> {
+    ) -> Result<Seen, String> {
         let (a, b) = tokio::io::duplex(64 * 1024);
         let acceptor = tokio_rustls::TlsAcceptor::from(server_config(server).unwrap());
-        let connector =
-            tokio_rustls::TlsConnector::from(client_config(client, vec![expected.into()]).unwrap());
+        let connector = tokio_rustls::TlsConnector::from(client);
         let srv = tokio::spawn(async move {
             let mut s = acceptor.accept(b).await.map_err(|e| e.to_string())?;
             let peer = peer_identity(s.get_ref().1).unwrap_or_default();
+            let group = key_exchange_group(s.get_ref().1);
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
-            Ok::<_, String>(peer)
+            Ok::<_, String>((peer, group))
         });
         let name = ServerName::try_from("mesh").unwrap();
         let cli = connector.connect(name, a).await;
@@ -420,9 +457,61 @@ mod tests {
             Ok(mut c) => {
                 c.write_all(b"ping").await.unwrap();
                 c.flush().await.unwrap();
-                srv.await.unwrap()
+                let (client_identity, server_group) = srv.await.unwrap()?;
+                Ok(Seen {
+                    client_identity,
+                    server_identity: peer_identity(c.get_ref().1).unwrap_or_default(),
+                    client_group: key_exchange_group(c.get_ref().1),
+                    server_group,
+                })
             }
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn handshake(
+        client: &Arc<CertStore>,
+        server: &Arc<CertStore>,
+        expected: &str,
+    ) -> Result<String, String> {
+        let cfg = client_config(client, vec![expected.into()]).unwrap();
+        handshake_with(cfg, server).await.map(|s| s.client_identity)
+    }
+
+    /// Scenario: Mesh mTLS negotiates hybrid post-quantum key exchange
+    #[tokio::test]
+    async fn mesh_mtls_prefers_hybrid_post_quantum_key_exchange() {
+        let ca = Ca::generate("cluster.local").unwrap();
+        let (client, server) = (workload(&ca, "web"), workload(&ca, "api"));
+        let (web, api) = (
+            "spiffe://cluster.local/ns/default/sa/web",
+            "spiffe://cluster.local/ns/default/sa/api",
+        );
+        let classical = Arc::new(CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        });
+        let configs = [
+            (
+                client_config(&client, vec![api.into()]).unwrap(),
+                "X25519MLKEM768",
+            ),
+            (
+                client_config_with(&client, vec![api.into()], classical).unwrap(),
+                "X25519",
+            ),
+        ];
+        for (cfg, group) in configs {
+            let seen = handshake_with(cfg, &server).await.unwrap();
+            assert_eq!(
+                seen,
+                Seen {
+                    client_identity: web.into(),
+                    server_identity: api.into(),
+                    client_group: group,
+                    server_group: group,
+                }
+            );
         }
     }
 

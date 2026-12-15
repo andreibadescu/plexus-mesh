@@ -141,6 +141,7 @@ pub async fn handle(
                     return;
                 }
             };
+            state.metrics.handshake(&cfg.name, tls.get_ref().1);
             let peer = peer_identity(tls.get_ref().1).unwrap_or_default();
             count(state, &cfg.name, "true", &peer);
             let peer = Some(peer.as_str()).filter(|p| !p.is_empty());

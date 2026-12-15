@@ -23,6 +23,8 @@ confidence-threshold = 0.9
 
 [bans]
 multiple-versions = "allow"
+# aws-lc-rs is the only crypto library.
+deny = [{ crate = "ring", reason = "use aws-lc-rs" }]
 wildcards = "deny"
 allow-wildcard-paths = true
 

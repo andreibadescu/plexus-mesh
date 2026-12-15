@@ -32,6 +32,9 @@ pub struct GatewayLimits {
     /// Timeout for requests on HTTP and HTTPS gateway listeners whose route
     /// sets none, until the response starts; `None` turns it off.
     pub request_timeout: Option<Duration>,
+    /// An egress tunnel that moves no bytes in either direction for this long
+    /// is closed; `None` turns it off.
+    pub tunnel_idle_timeout: Option<Duration>,
 }
 
 impl Default for GatewayLimits {
@@ -40,6 +43,7 @@ impl Default for GatewayLimits {
             idle_timeout: Duration::from_secs(30),
             max_connections: 10_000,
             request_timeout: Some(Duration::from_secs(60)),
+            tunnel_idle_timeout: Some(Duration::from_secs(3600)),
         }
     }
 }
@@ -190,7 +194,10 @@ pub async fn serve(
     };
     let acceptor = tokio_rustls::TlsAcceptor::from(credential.server_config());
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-        Ok(Ok(tls)) => http::serve(state, ctx(true), tls).await,
+        Ok(Ok(tls)) => {
+            state.metrics.handshake(&cfg.name, tls.get_ref().1);
+            http::serve(state, ctx(true), tls).await;
+        }
         Ok(Err(e)) => tracing::debug!(listener = %cfg.name, error = %e, "TLS handshake failed"),
         Err(_) => tracing::debug!(listener = %cfg.name, "TLS handshake timed out"),
     }

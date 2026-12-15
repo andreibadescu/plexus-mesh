@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -159,7 +160,7 @@ impl Mesh {
             poll: Duration::from_millis(100),
         };
         let (stop, stop_rx) = oneshot::channel::<()>();
-        let error = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let error = Arc::new(std::sync::Mutex::new(None));
         let err = error.clone();
         let thread = std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
@@ -347,6 +348,49 @@ pub fn metric(text: &str, fragments: &[&str]) -> Option<f64> {
         .find(|l| fragments.iter().all(|f| l.contains(f)))
         .and_then(|l| l.rsplit(' ').next())
         .and_then(|v| v.parse().ok())
+}
+
+/// A crypto provider whose key exchange offers only X25519, as a peer without
+/// post-quantum key exchange does.
+pub fn classical_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
+}
+
+/// A TLS client config with `provider` that trusts only `root_pem`.
+pub fn tls_client(
+    root_pem: &str,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in plexus_identity::parse_certs(root_pem)? {
+        roots.add(cert)?;
+    }
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// Complete a TLS handshake with `addr` as `server_name`, offering the key
+/// exchange groups of `provider`, and return the group it negotiated.
+pub async fn negotiated_group(
+    addr: SocketAddr,
+    server_name: &str,
+    root_pem: &str,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<&'static str> {
+    let cfg = tls_client(root_pem, provider)?;
+    let tcp = TcpStream::connect(addr).await?;
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(
+            rustls::pki_types::ServerName::try_from(server_name.to_owned())?,
+            tcp,
+        )
+        .await?;
+    Ok(plexus_identity::key_exchange_group(tls.get_ref().1))
 }
 
 /// An HTTP/1.1 keep-alive connection.

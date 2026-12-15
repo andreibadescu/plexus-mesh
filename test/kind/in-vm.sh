@@ -174,6 +174,19 @@ mesh_mtls() {
     [ -n "${line}" ]
 }
 
+post_quantum() {
+    pods=$(kubectl -n demo get pod -l app=echo -o jsonpath='{.items[*].metadata.name}')
+    [ -n "${pods}" ] || return 1
+    for pod in ${pods}; do
+        metrics=$(stats "${pod}")
+        lines=$(echo "${metrics}" | grep '^plexus_tls_handshakes_total{listener="inbound",' || true)
+        echo "${lines}" | sed "s/^/  ${pod}: /"
+        hybrid=$(echo "${lines}" | awk '/group="X25519MLKEM768"/ { n += $2 } END { print n + 0 }')
+        other=$(echo "${lines}" | awk '/^plexus/ && !/group="X25519MLKEM768"/ { n += $2 } END { print n + 0 }')
+        [ "${hybrid}" -gt 0 ] && [ "${other}" -eq 0 ] || return 1
+    done
+}
+
 outsider_rejected() {
     out=$(tally outside outsider http://echo.demo:8080/ --count 5)
     echo "${out}" | sed 's/^/  /'
@@ -554,6 +567,7 @@ check 'Pod that opts out is not injected' opted_out
 check 'Kubelet probes work in STRICT mode' probes_work
 check 'TrafficRoute splits traffic in kind' split
 check 'Mesh pod reaches mesh service over mTLS in kind' mesh_mtls
+check 'Mesh traffic in kind negotiates hybrid post-quantum key exchange' post_quantum
 check 'Non-mesh pod is rejected in STRICT mode' outsider_rejected
 check 'Unknown captured destination passes through' passthrough
 check 'Meshed client reaches a meshed pod by IP over mTLS' pod_ip_mtls

@@ -20,7 +20,8 @@ Label a namespace and its pods get a sidecar that gives them:
 
 - **mTLS with SPIFFE identities** (`spiffe://cluster.local/ns/<ns>/sa/<sa>`).
   Short-lived certificates from the built-in CA rotate at half life, and each
-  client checks the server's identity. The mode is STRICT or PERMISSIVE.
+  client checks the server's identity. The mode is STRICT or PERMISSIVE. TLS
+  prefers the hybrid post-quantum key exchange X25519MLKEM768.
 - **Access policies**: allow or deny callers by SPIFFE identity, namespace and port
   (`AccessPolicy`), and on HTTP ports by method, path, header and JWT subject.
   Bearer tokens are verified against trusted issuers (`JwtPolicy`). mTLS modes can
@@ -339,8 +340,11 @@ spec:
 
 If the named Gateway or its `EGRESS` listener is missing, or no gateway pod is
 ready, connections for its hosts are closed, never sent directly. Open tunnels
-are closed when a new policy no longer admits them. The gateway counts tunnels
-in `plexus_external_connections_total` by destination, caller and result.
+are closed when a new policy no longer admits them, and when they move no bytes
+in either direction for an hour: set `PLEXUS_GATEWAY_TUNNEL_IDLE_SECONDS` on
+the gateway container to change that, or 0 to turn it off. The gateway counts
+tunnels in `plexus_external_connections_total` by destination, caller and
+result.
 
 By default, captured connections to unknown destinations pass through. Set
 `PLEXUS_OUTBOUND_POLICY=registry-only` on the control plane, or
@@ -383,6 +387,13 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
 
 ### Security notes
 
+- TLS uses aws-lc-rs. Proxies, the control plane and gateway HTTPS listeners
+  prefer the hybrid post-quantum key exchange X25519MLKEM768 and fall back to
+  X25519 or the NIST curves for peers that do not offer it, such as proxies
+  built before it or older edge clients. Proxies count the TLS handshakes they
+  accept (inbound mesh mTLS, egress and HTTPS gateway listeners) in
+  `plexus_tls_handshakes_total` by listener and group, so classical-only peers
+  show there. Certificates are still signed with ECDSA P-256.
 - Kubelet `httpGet` and `tcpSocket` probes are rewritten to go through the proxy,
   so STRICT mode stays on for the application port. gRPC and HTTPS probe ports are
   excluded from capture.
@@ -412,9 +423,15 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   and only until the response starts. A response body that the client reads
   slowly is not bounded.
 - An egress gateway connects wherever the ExternalServices it admits point,
-  including addresses inside the cluster: admit only namespaces trusted with
-  that. Firewall rules should let only the egress gateway pods reach external
-  hosts.
+  including addresses inside the cluster, and so does a sidecar for an
+  ExternalService without a gateway. That includes a registered name whose DNS
+  records point, or later change to point, inside the cluster (DNS rebinding):
+  register only names whose DNS you trust, and admit only namespaces trusted
+  with that. Firewall rules should let only the egress gateway pods reach
+  external hosts.
+- An egress listener answers 404 to a tunnel for a host it does not list and
+  403 to one its policies refuse, so a mesh identity that reaches it can tell
+  registered hosts from refused ones. Host names are not secret.
 - For TLS, the host is the server name the application sends. The Host header
   inside the encrypted stream is not checked, so a CDN that serves several
   names on one address can be reached for any of them (domain fronting).
@@ -452,11 +469,15 @@ scripts/dev --net cargo deny fetch db         # advisory database for ./check se
 | Regenerate CRDs | `scripts/dev sh -c 'cargo run -q -p plexus-control -- crds > deploy/crds.yaml'` |
 
 Dependencies resolve with a publish-time cut-off of at least 7 days. To update
-them, run:
+them all, run:
 
 ```sh
-scripts/dev --net sh -c 'RUSTC_BOOTSTRAP=1 cargo update -Zunstable-options --publish-time "$(date -u -d "-7 days" +%Y-%m-%dT%H:%M:%SZ)"'
+scripts/dev --net sh -c 'RUSTC_BOOTSTRAP=1 cargo -Zunstable-options generate-lockfile --publish-time "$(date -u -d "-7 days" +%Y-%m-%dT%H:%M:%SZ)"'
 ```
+
+To add a dependency without updating the others, note the versions that
+command picks for the new crates, restore `Cargo.lock`, add the dependency and
+pin them with `cargo update -p NAME --precise VERSION`.
 
 `test/kind/run.sh` builds the images in the Colima profile, then creates a Lima
 VM with `--mount-none` and copies in only the image archive and test files. It

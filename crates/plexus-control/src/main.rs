@@ -182,6 +182,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    plexus_identity::install_default_provider();
     let cmd = Cli::parse().command;
     tokio::runtime::Runtime::new()?.block_on(async {
         tokio::select! {

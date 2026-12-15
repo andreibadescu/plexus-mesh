@@ -122,19 +122,28 @@ fn write_credential(certs: &Path, name: &str, ca: &Ca) {
 
 /// One HTTPS GET for `shop.example.com` to `addr`, trusting only `root_pem`.
 async fn https_get(addr: SocketAddr, root_pem: &str, path: &str) -> Result<Reply> {
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in plexus_identity::parse_certs(root_pem)? {
-        roots.add(cert)?;
-    }
-    let mut cfg = rustls::ClientConfig::builder_with_provider(plexus_identity::provider())
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    Ok(
+        https_get_with(addr, root_pem, path, plexus_identity::provider())
+            .await?
+            .0,
+    )
+}
+
+/// As [`https_get`], offering the key exchange groups of `provider`; also
+/// returns the group the handshake negotiated.
+async fn https_get_with(
+    addr: SocketAddr,
+    root_pem: &str,
+    path: &str,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<(Reply, &'static str)> {
+    let mut cfg = tls_client(root_pem, provider)?;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let tcp = TcpStream::connect(addr).await?;
     let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
         .connect(rustls::pki_types::ServerName::try_from(HOST)?, tcp)
         .await?;
+    let group = plexus_identity::key_exchange_group(tls.get_ref().1);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
     tokio::spawn(conn);
     let req = http::Request::get(path)
@@ -144,11 +153,12 @@ async fn https_get(addr: SocketAddr, root_pem: &str, path: &str) -> Result<Reply
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = resp.into_body().collect().await?.to_bytes();
-    Ok(Reply {
+    let reply = Reply {
         status,
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
-    })
+    };
+    Ok((reply, group))
 }
 
 /// Send `request` as is and return the status code of the reply.
@@ -343,6 +353,55 @@ async fn https_listener_terminates_tls_and_picks_up_a_rotated_certificate() {
         .await
         .unwrap();
     assert_eq!(r.status, 200);
+}
+
+/// Scenario: HTTPS gateway listeners prefer hybrid post-quantum key exchange
+#[tokio::test]
+async fn https_gateway_listeners_prefer_hybrid_post_quantum_key_exchange() {
+    let s = Setup::new().await;
+    let https = free_port();
+    let mut mesh = Mesh::prepare(&s.yaml(&https_listener(https, "shop-cert"), ""));
+    let ca = Ca::generate("edge.example").unwrap();
+    write_credential(&mesh.dir.join("certs"), "shop-cert", &ca);
+    mesh.start_control().await.unwrap();
+    let _api = mesh.proxy("api", "api-token").await;
+    let gateway = Proxy::spawn(mesh.proxy_options(
+        "ingress",
+        "edge",
+        "ingress-token",
+        Duration::from_secs(3600),
+    ));
+    gateway.wait_ready().await;
+
+    let mut seen = Vec::new();
+    for provider in [plexus_identity::provider(), classical_provider()] {
+        let (r, group) = https_get_with(local(https), ca.root_pem(), "/", provider)
+            .await
+            .unwrap();
+        println!("{group}: {} {}", r.status, r.body);
+        seen.push((r.status, group));
+    }
+    assert_eq!(seen, [(200, "X25519MLKEM768"), (200, "X25519")]);
+    let m = gateway.metrics().await;
+    let lines: Vec<&str> = m
+        .lines()
+        .filter(|l| l.starts_with("plexus_tls_handshakes_total"))
+        .collect();
+    println!("{lines:#?}");
+    for group in ["X25519MLKEM768", "X25519"] {
+        assert_eq!(
+            metric(
+                &m,
+                &[
+                    "plexus_tls_handshakes_total",
+                    "listener=\"public/https\"",
+                    &format!("group=\"{group}\"")
+                ]
+            ),
+            Some(1.0),
+            "{group}"
+        );
+    }
 }
 
 /// Scenario: Missing credential is rejected until it appears

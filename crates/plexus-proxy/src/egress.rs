@@ -4,7 +4,10 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -15,7 +18,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::server::Acceptor;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::ProxyState;
@@ -46,14 +49,15 @@ enum Head {
 }
 
 /// The host of a Host value or URI authority, without its port, lowercase.
-/// Empty values, IPv6 literals and values with a non-numeric port give `None`.
+/// Empty values, IPv6 literals and values with an empty or non-numeric port
+/// give `None`.
 pub fn host_of(authority: &str) -> Option<String> {
     let authority = authority.trim();
     if authority.starts_with('[') {
         return None;
     }
     let host = match authority.rsplit_once(':') {
-        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
         Some(_) => return None,
         None => authority,
     };
@@ -83,7 +87,9 @@ fn request_host(req: &httparse::Request<'_, '_>) -> Option<String> {
     let absolute = if target.starts_with('/') || target == "*" {
         None
     } else {
-        Some(host_of(target.parse::<http::Uri>().ok()?.host()?)?)
+        Some(host_of(
+            target.parse::<http::Uri>().ok()?.authority()?.as_str(),
+        )?)
     };
     match (absolute, header) {
         (Some(a), Some(h)) if a != h => None,
@@ -349,6 +355,7 @@ pub async fn serve(state: Arc<ProxyState>, cfg: Arc<ListenerCfg>, stream: TcpStr
             return;
         }
     };
+    state.metrics.handshake(&cfg.name, tls.get_ref().1);
     let Some(peer) = plexus_identity::peer_identity(tls.get_ref().1) else {
         return;
     };
@@ -426,6 +433,7 @@ async fn open_tunnel(
         peer: peer.to_owned(),
         host,
         port,
+        idle_timeout: state.gateway_limits.tunnel_idle_timeout,
     };
     tokio::spawn(async move {
         if let Ok(upgraded) = on_upgrade.await {
@@ -455,20 +463,31 @@ struct Tunnel {
     peer: String,
     host: String,
     port: u16,
+    idle_timeout: Option<Duration>,
 }
 
 impl Tunnel {
-    /// Relay until either side closes, or until a new config no longer lists
-    /// the destination or admits the peer to it.
+    /// Relay until either side closes, until no bytes have moved for the idle
+    /// timeout, or until a new config no longer lists the destination or
+    /// admits the peer to it.
     async fn relay<A, B>(
         self,
         mut changes: tokio::sync::watch::Receiver<u64>,
-        mut client: A,
-        mut upstream: B,
+        client: A,
+        upstream: B,
     ) where
         A: AsyncRead + AsyncWrite + Unpin,
         B: AsyncRead + AsyncWrite + Unpin,
     {
+        let activity = Activity::new();
+        let mut client = Tracked::new(client, &activity);
+        let mut upstream = Tracked::new(upstream, &activity);
+        let idle = async {
+            match self.idle_timeout {
+                Some(timeout) => activity.idle_for(timeout).await,
+                None => std::future::pending().await,
+            }
+        };
         let revoked = async {
             while changes.changed().await.is_ok() {
                 if let Err((result, reason)) =
@@ -486,7 +505,108 @@ impl Tunnel {
         tokio::select! {
             _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
             () = revoked => {}
+            () = idle => {
+                tracing::debug!(listener = %self.listener, peer = %self.peer, host = %self.host, port = self.port, "idle tunnel closed");
+            }
         }
+    }
+}
+
+/// When bytes last moved through a tunnel, shared by both of its streams.
+#[derive(Debug, Clone)]
+struct Activity {
+    start: tokio::time::Instant,
+    /// Milliseconds after `start`.
+    last: Arc<AtomicU64>,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            last: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    fn last(&self) -> tokio::time::Instant {
+        self.start + Duration::from_millis(self.last.load(Ordering::Relaxed))
+    }
+
+    /// Resolves once no bytes have moved for `timeout`.
+    async fn idle_for(&self, timeout: Duration) {
+        loop {
+            let deadline = self.last() + timeout;
+            if deadline <= tokio::time::Instant::now() {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
+
+/// A stream that records reads that return data in an [`Activity`].
+struct Tracked<S> {
+    inner: S,
+    activity: Activity,
+}
+
+impl<S> Tracked<S> {
+    fn new(inner: S, activity: &Activity) -> Self {
+        Self {
+            inner,
+            activity: activity.clone(),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Tracked<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.activity.touch();
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 
@@ -570,5 +690,23 @@ mod tests {
         for bad in ["", ":80", "[::1]", "a:b", "user@host", "a b"] {
             assert_eq!(host_of(bad), None, "{bad:?}");
         }
+    }
+
+    /// Scenario: A Host with an empty port names no host
+    #[test]
+    fn a_host_with_an_empty_port_names_no_host() {
+        assert_eq!(host_of("api.example.com:"), None);
+        assert_eq!(
+            host_of("api.example.com:8080").as_deref(),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            http("GET / HTTP/1.1\r\nHost: api.example.com:\r\n\r\n"),
+            Head::Done(None)
+        );
+        assert_eq!(
+            http("GET http://api.example.com:/ HTTP/1.1\r\n\r\n"),
+            Head::Done(None)
+        );
     }
 }

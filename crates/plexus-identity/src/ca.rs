@@ -38,7 +38,7 @@ impl std::fmt::Debug for Ca {
 }
 
 fn random_serial() -> SerialNumber {
-    use ring::rand::{SecureRandom, SystemRandom};
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 16];
     // Only fails when the OS random number generator is unavailable, which is fatal anyway.
     #[allow(clippy::expect_used)]

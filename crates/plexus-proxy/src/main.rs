@@ -85,6 +85,14 @@ struct RunArgs {
         default_value_t = 60
     )]
     gateway_request_timeout_seconds: u64,
+    /// Seconds an egress tunnel may move no bytes before it is closed; 0 turns
+    /// the limit off.
+    #[arg(
+        long,
+        env = "PLEXUS_GATEWAY_TUNNEL_IDLE_SECONDS",
+        default_value_t = 3600
+    )]
+    gateway_tunnel_idle_seconds: u64,
 }
 
 #[derive(Parser)]
@@ -160,6 +168,8 @@ async fn run(a: RunArgs) -> Result<()> {
                 max_connections: usize::try_from(a.gateway_max_connections)?,
                 request_timeout: Some(Duration::from_secs(a.gateway_request_timeout_seconds))
                     .filter(|t| !t.is_zero()),
+                tunnel_idle_timeout: Some(Duration::from_secs(a.gateway_tunnel_idle_seconds))
+                    .filter(|t| !t.is_zero()),
             },
         },
         shutdown_signal(),
@@ -174,6 +184,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    plexus_identity::install_default_provider();
     match Cli::parse().command {
         Command::Run(a) => tokio::runtime::Runtime::new()?.block_on(run(*a)),
         Command::InitIptables(a) => {
