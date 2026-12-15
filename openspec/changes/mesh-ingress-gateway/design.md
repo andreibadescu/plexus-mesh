@@ -76,11 +76,14 @@ an inbound port checked per request, with no peer identity and the listener port
 3. The access policies that select the gateway workload decide, or the request
    gets 403. Rules with `principals` or `namespaces` never match edge traffic.
 
-The normalized path is used for routing and forwarded. The proxy sets
-`x-forwarded-proto` to `http` or `https` and appends the client address to
-`x-forwarded-for`. The Host header is kept. Requests go to the chosen cluster
-with retries, timeouts and mesh mTLS as on the outbound path, so the backend sees
-the gateway's SPIFFE ID.
+Before these steps, a request with more than one Host header gets 400, since
+another hop could pick the other one. The normalized path is used for routing
+and forwarded. The Host header is kept, except that a request with a URI
+authority (absolute form, or HTTP/2) gets that authority as its Host, since
+routing uses it. The proxy sets `x-forwarded-proto` to `http` or `https` and
+appends the client address to `x-forwarded-for`. Requests go to the chosen
+cluster with retries, timeouts and mesh mTLS as on the outbound path, so the
+backend sees the gateway's SPIFFE ID.
 
 ## Token hardening
 

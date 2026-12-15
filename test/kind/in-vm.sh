@@ -277,18 +277,18 @@ EOF
         i=$((i + 1)); [ "${i}" -lt 30 ] || return 1
         sleep 2
     done
-    pod=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].metadata.name}')
-    before=$(gateway_peer_count "${pod}")
     http=$(repeat 5 edge_http /)
     https=$(repeat 5 edge_https /)
-    other=$(edge_http / -H 'Host: other.example.com')
-    after=$(gateway_peer_count "${pod}")
+    other=$(edge "http://${node_ip}:${http_port}/" -H 'Host: other.example.com')
+    # The gateway keeps its upstream connections open, so one is enough.
+    pod=$(kubectl -n demo get pod -l app=echo,version=v1 -o jsonpath='{.items[0].metadata.name}')
+    seen=$(gateway_peer_count "${pod}")
     echo "  HTTP: ${http}"
     echo "  HTTPS: ${https}"
     echo "  other host: ${other}"
-    echo "  mTLS connections from the gateway on ${pod}: ${before} -> ${after}"
+    echo "  mTLS connections from the gateway on ${pod}: ${seen}"
     [ "${http}" = '5 200 v1' ] && [ "${https}" = '5 200 v1' ] &&
-        [ "${other%% *}" = 404 ] && [ "${after}" -gt "${before}" ]
+        [ "${other%% *}" = 404 ] && [ "${seen}" -ge 1 ]
 }
 
 gateway_tokens() {

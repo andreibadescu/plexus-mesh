@@ -39,7 +39,9 @@ answer requests for unknown hosts with 404.
   the meshed `api` service
 - **THEN** a request for `shop.example.com` gets 200 from `api` with
   `x-forwarded-proto: http` and the client address in `x-forwarded-for`, a request
-  for another host gets 404, and the `api` proxy reports the gateway's SPIFFE ID
+  for another host gets 404, one with two Host headers gets 400, an absolute-form
+  request reaches `api` with its authority as Host, and the `api` proxy reports
+  the gateway's SPIFFE ID
 
 #### Scenario: HTTPS listener terminates TLS and picks up a rotated certificate
 

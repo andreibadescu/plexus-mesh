@@ -13,6 +13,7 @@ use hyper_util::rt::TokioIo;
 use plexus_echo::jwt::Signer;
 use plexus_echo::{Behaviour, Echo, Reply};
 use plexus_identity::Ca;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::common::*;
@@ -143,6 +144,19 @@ async fn https_get(addr: SocketAddr, root_pem: &str, path: &str) -> Result<Reply
     })
 }
 
+/// Send `request` as is and return the status code of the reply.
+async fn raw_status(port: u16, request: &str) -> u16 {
+    let mut s = TcpStream::connect(local(port)).await.unwrap();
+    s.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    String::from_utf8_lossy(&buf)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
+}
+
 fn https_listener(port: u16, credential: &str) -> String {
     format!(
         "        - {{ name: https, port: {port}, protocol: HTTPS, tls: {{ credentialName: {credential} }} }}\n"
@@ -193,7 +207,20 @@ async fn gateway_routes_requests_by_host_to_mesh_services_over_mtls() {
         .await
         .unwrap();
     assert_eq!(other.status, 404);
+    let two_hosts = plexus_echo::get(local(s.http), HOST, "/", &[("host", "other.example.com")])
+        .await
+        .unwrap();
+    assert_eq!(two_hosts.status, 400, "two Host headers");
     assert_eq!(s.app_requests(), 2, "the unknown host never reached api");
+    // An absolute-form request is routed by its authority, and api sees that host.
+    let absolute = raw_status(
+        s.http,
+        &format!(
+            "GET http://{HOST}/abs HTTP/1.1\r\nHost: other.example.com\r\nx-echo-expect-host: {HOST}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(absolute, 200, "the Host header follows the authority");
 
     let peer = format!("peer_identity=\"{GATEWAY_ID}\"");
     let api_metrics = api.metrics().await;

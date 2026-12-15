@@ -388,10 +388,16 @@ pub fn review(body: &[u8], cfg: &InjectConfig) -> AdmissionReview<DynamicObject>
         (Ok(before), Ok(after)) => json_patch::diff(&before, &after),
         _ => return resp.into_review(),
     };
+    let what = if annotation(pod, INJECT_ANNOTATION) == Some(crate::kube_source::GATEWAY_INJECTION)
+    {
+        "gateway proxy configured"
+    } else {
+        "sidecar injected"
+    };
     tracing::info!(
         namespace = %req.namespace.as_deref().unwrap_or(""),
         pod = %pod.metadata.name.as_deref().or(pod.metadata.generate_name.as_deref()).unwrap_or(""),
-        "sidecar injected"
+        "{what}"
     );
     match resp.clone().with_patch(patch) {
         Ok(r) => r.into_review(),
