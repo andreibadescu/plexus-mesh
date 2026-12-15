@@ -21,10 +21,10 @@ use plexus_identity::CertStore;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
 use crate::config::{ClusterCfg, EndpointCfg, LbPolicy, UpstreamProtocol};
+use crate::dial::Source;
 use crate::metrics::{ClusterLabels, Metrics, OverflowLabels, UpstreamConnectionLabels};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -46,7 +46,8 @@ enum Upstream {
 }
 
 /// The HTTP/2 target of an HTTP/1.1 request for HTTP/2 between proxies:
-/// `http://<Host><path>`, with `upstream` for a missing or empty Host. `None`
+/// `http://<authority><path>`, where the authority is that of an absolute-form
+/// target (RFC 9112, section 3.2.2), else the Host, else `upstream`. `None`
 /// for what HTTP/2 cannot carry the same way: CONNECT, a target that is not a
 /// path, more than one Host or a Host that is not a valid authority.
 fn h2_target<B>(req: &Request<B>) -> Option<Uri> {
@@ -60,6 +61,7 @@ fn h2_target<B>(req: &Request<B>) -> Option<Uri> {
     let mut hosts = req.headers().get_all(HOST).iter();
     let host = match (hosts.next(), hosts.next()) {
         (_, Some(_)) => return None,
+        _ if req.uri().authority().is_some() => req.uri().authority()?.as_str(),
         (None, None) => "upstream",
         (Some(h), None) => match h.to_str().ok()? {
             "" => "upstream",
@@ -80,6 +82,8 @@ fn h2_target<B>(req: &Request<B>) -> Option<Uri> {
 fn into_h2<B>(req: Request<B>, uri: Uri) -> Request<B> {
     let (mut parts, body) = req.into_parts();
     parts.headers.remove(HOST);
+    // HTTP/2 has no connection options; TE: trailers stays (RFC 9113, 8.2.2).
+    parts.headers.remove(http::header::CONNECTION);
     parts.uri = uri;
     parts.version = Version::HTTP_2;
     Request::from_parts(parts, body)
@@ -232,6 +236,7 @@ pub struct ClusterState {
     rr: AtomicUsize,
     shared: Arc<Shared>,
     metrics: Arc<Metrics>,
+    source: Source,
 }
 
 impl std::fmt::Debug for ClusterState {
@@ -408,7 +413,7 @@ impl ClusterState {
     ) -> Result<(Box<dyn Io>, bool), UpstreamError> {
         let timeout = self.cfg.load().connect_timeout;
         let addr = ep.cfg.addr;
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        let tcp = tokio::time::timeout(timeout, crate::dial::connect(self.source, addr))
             .await
             .map_err(|_| UpstreamError::Connect(format!("{addr}: timed out")))?
             .map_err(|e| UpstreamError::Connect(format!("{addr}: {e}")))?;
@@ -603,6 +608,7 @@ pub struct ClusterManager {
     clusters: ArcSwap<HashMap<String, Arc<ClusterState>>>,
     certs: Arc<CertStore>,
     metrics: Arc<Metrics>,
+    source: Source,
 }
 
 impl std::fmt::Debug for ClusterManager {
@@ -613,10 +619,16 @@ impl std::fmt::Debug for ClusterManager {
 
 impl ClusterManager {
     pub fn new(certs: Arc<CertStore>, metrics: Arc<Metrics>) -> Self {
+        Self::with_source(certs, metrics, Source::default())
+    }
+
+    /// Clusters whose connections come from `source`.
+    pub fn with_source(certs: Arc<CertStore>, metrics: Arc<Metrics>, source: Source) -> Self {
         Self {
             clusters: ArcSwap::from_pointee(HashMap::new()),
             certs,
             metrics,
+            source,
         }
     }
 
@@ -660,6 +672,7 @@ impl ClusterManager {
                     rr: AtomicUsize::new(0),
                     shared: Arc::new(Shared::default()),
                     metrics: self.metrics.clone(),
+                    source: self.source,
                 }),
             };
             prepared.next.insert(name.clone(), state);
@@ -691,6 +704,7 @@ mod tests {
     }
 
     /// Scenario: Requests that HTTP/2 cannot carry use HTTP/1.1
+    /// Scenario: An absolute-form request keeps its authority over HTTP/2
     #[test]
     fn requests_that_http2_cannot_carry_keep_http1() {
         let target =
@@ -716,6 +730,16 @@ mod tests {
         );
         assert_eq!(target(Method::GET, "/", &["bad host"]), None);
         assert_eq!(target(Method::GET, "/", &["user@echo"]), None);
+        assert_eq!(
+            target(Method::GET, "http://echo.demo:8080/a", &[]).as_deref(),
+            Some("http://echo.demo:8080/a"),
+            "absolute form without Host"
+        );
+        assert_eq!(
+            target(Method::GET, "http://echo.demo/a?b", &["other:9"]).as_deref(),
+            Some("http://echo.demo/a?b"),
+            "absolute form with another Host"
+        );
 
         let req = request(Method::GET, "/x", &["echo.demo:8080"]);
         let uri = h2_target(&req).unwrap();

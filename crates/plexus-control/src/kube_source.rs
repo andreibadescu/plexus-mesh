@@ -232,6 +232,9 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                     .and_then(|ip| ip.parse().ok()),
                 gateway: is_gateway(p),
                 ready: is_ready(p),
+                node: p.spec.as_ref().and_then(|s| s.node_name.clone()),
+                // Ambient pods are found in ambient-capture.
+                ambient: false,
             })
             .collect(),
     };

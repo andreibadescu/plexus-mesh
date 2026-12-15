@@ -285,6 +285,12 @@ pub struct Workload {
     /// The pod is ready and not being deleted.
     #[serde(default = "yes")]
     pub ready: bool,
+    /// The node the pod runs on.
+    #[serde(default)]
+    pub node: Option<String>,
+    /// The node proxy carries the pod's traffic (ambient mode).
+    #[serde(default)]
+    pub ambient: bool,
 }
 
 fn yes() -> bool {

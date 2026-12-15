@@ -10,11 +10,13 @@ use tonic::Status;
 /// Audience projected tokens must carry.
 pub const AUDIENCE: &str = "plexus-mesh";
 
-/// An authenticated workload: namespace and service account.
+/// An authenticated workload: namespace and service account, and the node of
+/// the pod a token is bound to, when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workload {
     pub namespace: String,
     pub service_account: String,
+    pub node: Option<String>,
 }
 
 #[tonic::async_trait]
@@ -49,6 +51,9 @@ struct TokenEntry {
     token: String,
     namespace: String,
     service_account: String,
+    /// The node the token is bound to.
+    #[serde(default)]
+    node: Option<String>,
 }
 
 /// Fixed tokens for local mode and tests.
@@ -70,6 +75,7 @@ impl StaticTokens {
                         Workload {
                             namespace: t.namespace,
                             service_account: t.service_account,
+                            node: t.node.filter(|n| !n.is_empty()),
                         },
                     )
                 })
@@ -127,6 +133,7 @@ impl Authenticator for TokenReviewer {
             Some((ns, sa)) if !ns.is_empty() && !sa.is_empty() => Ok(Workload {
                 namespace: ns.to_owned(),
                 service_account: sa.to_owned(),
+                node: None,
             }),
             _ => Err(Status::permission_denied(
                 "token does not belong to a service account",

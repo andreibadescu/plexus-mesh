@@ -166,7 +166,10 @@ pub async fn read_host<S: AsyncRead + Unpin>(
 
 /// Connect to `target`'s addresses, or to the addresses its host resolves to,
 /// in order, within 10 seconds.
-pub async fn connect_direct(target: &ExternalTarget) -> std::io::Result<TcpStream> {
+pub async fn connect_direct(
+    target: &ExternalTarget,
+    source: crate::dial::Source,
+) -> std::io::Result<TcpStream> {
     let attempt = async {
         let addrs: Vec<SocketAddr> = if target.addresses.is_empty() {
             tokio::net::lookup_host((target.host.as_str(), target.port))
@@ -184,7 +187,7 @@ pub async fn connect_direct(target: &ExternalTarget) -> std::io::Result<TcpStrea
             format!("{} has no address", target.host),
         );
         for addr in addrs {
-            match TcpStream::connect(addr).await {
+            match crate::dial::connect(source, addr).await {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     return Ok(s);
@@ -209,7 +212,7 @@ pub async fn connect_direct(target: &ExternalTarget) -> std::io::Result<TcpStrea
 pub async fn connect(state: &ProxyState, target: &ExternalTarget) -> Result<Box<dyn Io>, String> {
     match &target.gateway_cluster {
         Some(cluster) => tunnel(state, cluster, target).await,
-        None => connect_direct(target)
+        None => connect_direct(target, state.source)
             .await
             .map(|s| Box::new(s) as Box<dyn Io>)
             .map_err(|e| e.to_string()),
@@ -343,7 +346,7 @@ fn admitted(
 /// Serve one connection on an egress listener: mesh mTLS, then one CONNECT
 /// request whose request head must arrive within the gateway idle timeout.
 pub async fn serve(state: Arc<ProxyState>, cfg: Arc<ListenerCfg>, stream: TcpStream) {
-    let acceptor = tokio_rustls::TlsAcceptor::from(state.egress_tls.clone());
+    let acceptor = tokio_rustls::TlsAcceptor::from(state.mesh_tls.clone());
     let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => {
@@ -416,7 +419,7 @@ async fn open_tunnel(
             };
         }
     };
-    let upstream = match connect_direct(&target).await {
+    let upstream = match connect_direct(&target, state.source).await {
         Ok(s) => s,
         Err(e) => {
             count(state, &cfg.name, &key, peer, "failed");

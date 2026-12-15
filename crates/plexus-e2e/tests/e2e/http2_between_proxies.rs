@@ -127,12 +127,13 @@ fn accepted_from(metrics: &str, peer: &str) -> Option<f64> {
 }
 
 /// A workload certificate for `token`, as a proxy would hold it.
-async fn workload_store(mesh: &Mesh, token: &str) -> Arc<CertStore> {
+pub(crate) async fn workload_store(mesh: &Mesh, token: &str) -> Arc<CertStore> {
     let (key, csr) = plexus_identity::generate_csr(&[]).unwrap();
     let channel = plexus_proxy::control::channel(&mesh.url(), "localhost", &mesh.root_pem).unwrap();
     let mut req = tonic::Request::new(SignRequest {
         csr_pem: csr,
         ttl_seconds: 600,
+        ..Default::default()
     });
     req.metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());

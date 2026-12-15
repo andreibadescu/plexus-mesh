@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{CONNECTION, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE};
+use http::header::{CONNECTION, HOST, TE, TRANSFER_ENCODING, UPGRADE};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
 };
@@ -177,6 +177,34 @@ pub fn local_reply(status: StatusCode, msg: &str) -> Response<Body> {
     resp
 }
 
+/// Whether the client accepts response trailers (`TE: trailers`).
+pub(crate) fn wants_trailers(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(TE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| {
+            t.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("trailers")
+        })
+}
+
+/// Tell the next hop that response trailers are accepted. HTTP/1.1 lists TE
+/// as a connection option (RFC 9110, section 10.1.4); HTTP/2 hops drop
+/// `Connection` before sending.
+pub(crate) fn accept_trailers(headers: &mut HeaderMap, version: Version) {
+    headers.insert(TE, HeaderValue::from_static("trailers"));
+    if version != Version::HTTP_2 {
+        headers.insert(CONNECTION, HeaderValue::from_static("te"));
+    }
+}
+
+/// Remove the hop-by-hop fields. `Trailer` is end to end: it names the
+/// trailer fields, which HTTP/1.1 hops only send when it lists them.
 pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let listed: Vec<HeaderName> = headers
         .get_all(CONNECTION)
@@ -188,7 +216,7 @@ pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     for name in listed {
         headers.remove(name);
     }
-    for name in [CONNECTION, TRANSFER_ENCODING, UPGRADE, TE, TRAILER] {
+    for name in [CONNECTION, TRANSFER_ENCODING, UPGRADE, TE] {
         headers.remove(name);
     }
     headers.remove("keep-alive");
@@ -365,14 +393,9 @@ async fn route_and_forward(
     };
 
     let (parts, body) = req.into_parts();
+    let absolute = parts.uri.authority().is_some();
     let mut headers = parts.headers;
-    let wants_trailers = headers
-        .get(TE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("trailers"))
-        });
+    let wants_trailers = wants_trailers(&headers);
     strip_hop_by_hop(&mut headers);
     if !headers.contains_key(REQUEST_ID) {
         headers.insert(REQUEST_ID, request_id());
@@ -386,7 +409,7 @@ async fn route_and_forward(
     let (uri, version) = if protocol == UpstreamProtocol::Http2 {
         headers.remove(HOST);
         if wants_trailers {
-            headers.insert(TE, HeaderValue::from_static("trailers"));
+            accept_trailers(&mut headers, Version::HTTP_2);
         }
         let uri = Uri::builder()
             .scheme("http")
@@ -400,10 +423,15 @@ async fn route_and_forward(
             .map_err(|e| e.to_string());
         (uri, Version::HTTP_2)
     } else {
-        if !headers.contains_key(HOST)
+        // Routing used the target's authority over Host (RFC 9112, section
+        // 3.2.2); HTTP/1.1 carries it in Host.
+        if (absolute || !headers.contains_key(HOST))
             && let Ok(v) = HeaderValue::from_str(&authority)
         {
             headers.insert(HOST, v);
+        }
+        if wants_trailers {
+            accept_trailers(&mut headers, Version::HTTP_11);
         }
         (
             path.parse::<Uri>().map_err(|e| e.to_string()),

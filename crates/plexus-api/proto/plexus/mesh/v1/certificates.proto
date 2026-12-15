@@ -12,6 +12,10 @@ message SignRequest {
   string csr_pem = 1;
   // Requested lifetime; the CA may shorten it. 0 means the CA default.
   uint32 ttl_seconds = 2;
+  // A node proxy names the ambient pod of its node that the certificate is
+  // for; empty for the caller's own identity.
+  string namespace = 3;
+  string pod_name = 4;
 }
 
 message SignResponse {

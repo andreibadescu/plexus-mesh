@@ -42,7 +42,11 @@ Label a namespace and its pods get a sidecar that gives them:
   over HTTP/1.1. Concurrent requests no longer open one connection each.
   Proxies built before this keep HTTP/1.1 with each other and with new ones.
   Proxies count the HTTP connections they open in
-  `plexus_upstream_connections_total` by cluster and protocol.
+  `plexus_upstream_connections_total` by cluster and protocol. Each such
+  connection carries up to 1000 requests at once; a connection quiet for 30
+  seconds is pinged and closed if the peer does not answer within 20 seconds.
+  Request and response trailers pass through HTTP/1.1 hops as through HTTP/2
+  ones when the client sends `TE: trailers`.
 - **Resilience**: retries, per-try and route timeouts, circuit breaking
   (`maxRequests`, `maxConnections`, `maxPendingRequests`) and outlier ejection.
 - **Load balancing**: round robin, least request (power of two choices) or random.
@@ -473,8 +477,9 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
   connection's access check, repeated against the current policies for each
   request. A policy change that refuses the peer closes the connection.
   Requests that HTTP/2 cannot carry the same way (CONNECT, targets that are
-  not paths, a Host that is not a valid authority) use HTTP/1.1. Header lists
-  up to 408 KiB pass, as over HTTP/1.1.
+  not paths, a Host that is not a valid authority) use HTTP/1.1. An
+  absolute-form request keeps its target's authority, whatever its Host
+  says. Header lists up to 408 KiB pass, as over HTTP/1.1.
 - Gateway TLS keys stay in the gateway pod: the proxy reads them from the mounted
   Secret, and neither the control plane nor PXDS sees them. The control plane
   needs no access to Secrets. The proxy re-reads the files at most every 5
@@ -511,6 +516,12 @@ injected bootstrap root no longer matches. Restore the backup, or re-inject with
 - A `ProxyScope` limits what a sidecar's config holds, not who may call a
   service: with `ALLOW_ANY`, a workload's traffic to a service outside its
   scope still leaves as pass-through. Use `AccessPolicy` to refuse callers.
+- A node proxy (ambient mode, in progress) authenticates as the service
+  account `plexus-node` of the root namespace with a token bound to its node,
+  and may obtain the certificates and configs of that node's ambient pods
+  only, with each pod's own identity: the trust a node already has over its
+  pods. It checks access policies per connection; rules with request fields
+  fail closed there, as on egress tunnels.
 - Config versions are the first 128 bits of the SHA-256 digest of the encoded
   config, so two configs never share a version in practice.
 - The control plane may update only the `plexus-sidecar-injector` webhook
@@ -570,7 +581,7 @@ independent review, then `./flow NAME ready SHA`.
 | Ingress gateway (done) | `Gateway` listeners for HTTP and HTTPS, edge token and request checks, token hardening, connection limits |
 | Egress gateway (done) | `ExternalService`, `EGRESS` gateway listeners, host conditions, registry-only outbound policy, gateway request timeout |
 | Efficiency (done) | Delta config updates, sidecar scoping, HTTP/2 between proxies, aws-lc-rs with post-quantum key exchange |
-| Ambient | Node-level L4 proxy integrated with the plexus CNI |
+| Ambient (in progress) | Node-level L4 proxy integrated with the plexus CNI: the node proxy and its control plane side are built and tested locally ([ambient-node-proxy](openspec/changes/ambient-node-proxy/proposal.md)); capture on plexus nodes, the DaemonSet and the kind check come next |
 
 ## License
 

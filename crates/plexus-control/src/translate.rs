@@ -835,7 +835,57 @@ fn referenced_clusters(
 }
 
 /// The complete config for the proxy described by `node`.
+/// The service account node proxies run as, in the root namespace.
+pub const NODE_PROXY_SERVICE_ACCOUNT: &str = "plexus-node";
+
+/// The ambient pods on `node_name` that have an address and a service account.
+pub fn ambient_workloads<'a>(
+    mesh: &'a Mesh,
+    node_name: &'a str,
+) -> impl Iterator<Item = &'a crate::model::Workload> + 'a {
+    mesh.workloads.iter().filter(move |w| {
+        w.ambient
+            && w.node.as_deref() == Some(node_name)
+            && w.address.is_some()
+            && w.service_account
+                .as_deref()
+                .is_some_and(|sa| !sa.is_empty())
+    })
+}
+
+/// The ambient pod `namespace/pod` on `node_name`.
+pub fn ambient_workload<'a>(
+    mesh: &'a Mesh,
+    node_name: &'a str,
+    namespace: &str,
+    pod: &str,
+) -> Option<&'a crate::model::Workload> {
+    ambient_workloads(mesh, node_name).find(|w| w.namespace == namespace && w.name == pod)
+}
+
+/// A node stream's config: the node's ambient workloads, in namespace and
+/// name order.
+fn node_config(mesh: &Mesh, node_name: &str) -> pb::ProxyConfig {
+    pb::ProxyConfig {
+        ambient_workloads: ambient_workloads(mesh, node_name)
+            .map(|w| pb::AmbientWorkload {
+                namespace: w.namespace.clone(),
+                pod_name: w.name.clone(),
+                address: w.address.map(|a| a.to_string()).unwrap_or_default(),
+                service_account: w.service_account.clone().unwrap_or_default(),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The config of `node`. Ambient workloads get an L4 config: no listeners or
+/// route tables, every service port as TCP, nothing checked per request.
 pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
+    if node.role() == pb::ProxyRole::Node {
+        return node_config(mesh, &node.node_name);
+    }
+    let l4 = node.role() == pb::ProxyRole::AmbientWorkload;
     let namespace = node.namespace.as_str();
     let labels = workload_labels(mesh, node);
     let mut clusters = BTreeMap::new();
@@ -886,22 +936,27 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
     {
         let fqdn = svc.fqdn(&mesh.settings.cluster_domain);
         for sp in &svc.ports {
-            if sp.protocol.is_http() {
+            let http = sp.protocol.is_http() && !l4;
+            if http {
                 tables
                     .entry(sp.port)
                     .or_default()
                     .push(virtual_host(mesh, svc, sp, &names));
             }
             if let Some(vip) = svc.vip {
-                let (route_table, cluster) = if sp.protocol.is_http() {
-                    (route_table_name(sp.port), String::new())
+                let (protocol, route_table, cluster) = if http {
+                    (proto(sp.protocol), route_table_name(sp.port), String::new())
                 } else {
-                    (String::new(), cluster_name(sp.port, "", &fqdn))
+                    (
+                        pb::Protocol::Tcp,
+                        String::new(),
+                        cluster_name(sp.port, "", &fqdn),
+                    )
                 };
                 outbound.push(pb::OutboundService {
                     address: vip.to_string(),
                     port: u32::from(sp.port),
-                    protocol: proto(sp.protocol).into(),
+                    protocol: protocol.into(),
                     route_table,
                     cluster,
                 });
@@ -910,10 +965,10 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
     }
     outbound.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
 
-    let gateway = is_gateway(mesh, node);
+    let gateway = !l4 && is_gateway(mesh, node);
     let mut listeners = Vec::new();
     // Without iptables, a gateway's inbound capture listener would forward to itself.
-    if mesh.settings.capture && !gateway {
+    if mesh.settings.capture && !gateway && !l4 {
         listeners.push(pb::Listener {
             name: "outbound".into(),
             address: "0.0.0.0".into(),
@@ -931,7 +986,7 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
             })),
         });
     }
-    if let Some(local) = local_proxy(mesh, node) {
+    if let Some(local) = local_proxy(mesh, node).filter(|_| !l4) {
         for l in &local.listeners {
             if scope.is_some() && l.protocol.is_http() {
                 // The listener's route table, even without a service in scope.
@@ -1050,9 +1105,18 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
             .into(),
             trust_domain: mesh.settings.trust_domain.clone(),
             access_policies: access_policies_for(mesh, namespace, &labels),
-            http_ports: http_ports_for(mesh, node),
-            jwt_issuers: jwt_issuers_for(mesh, namespace, &labels),
+            http_ports: if l4 {
+                Vec::new()
+            } else {
+                http_ports_for(mesh, node)
+            },
+            jwt_issuers: if l4 {
+                Vec::new()
+            } else {
+                jwt_issuers_for(mesh, namespace, &labels)
+            },
         }),
+        ambient_workloads: Vec::new(),
     }
 }
 
@@ -2076,5 +2140,128 @@ proxies:
             [("outbound|8080", 0)]
         );
         plexus_proxy::config::Config::try_from(local).unwrap();
+    }
+
+    /// Scenario: Ambient workloads get an L4 config
+    #[test]
+    fn ambient_workloads_get_an_l4_config() {
+        const JWKS: &str = r#"{"keys":[{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}]}"#;
+        let mut m: Mesh = serde_yaml::from_str(&format!(
+            r#"
+settings: {{ capture: true }}
+services:
+  - name: api
+    namespace: shop
+    vip: 10.96.0.20
+    ports: [{{ name: http, port: 80, protocol: http }}, {{ name: db, port: 5432, protocol: tcp }}]
+    endpoints: [{{ address: 10.0.0.5, ports: {{ http: 8080, db: 5432 }}, serviceAccount: api, mesh: true }}]
+routes:
+  - name: api
+    namespace: shop
+    spec: {{ hosts: [api], http: [{{ route: [{{ host: api }}], timeout: 2s }}] }}
+jwtPolicies:
+  - name: users
+    namespace: shop
+    spec: {{ issuers: [{{ issuer: https://users.example.com, jwks: '{JWKS}' }}] }}
+accessPolicies:
+  - name: api
+    namespace: shop
+    spec:
+      selector: {{ matchLabels: {{ app: api }} }}
+      rules: [{{ paths: ["/public/*"] }}]
+workloads:
+  - {{ namespace: shop, name: api-1, serviceAccount: api, labels: {{ app: api }}, address: 10.0.0.5, node: a, ambient: true }}
+  - {{ namespace: shop, name: api-2, serviceAccount: api, address: 10.0.0.6, node: b, ambient: true }}
+  - {{ namespace: shop, name: web-1, serviceAccount: web, address: 10.0.0.7, node: a }}
+  - {{ namespace: alpha, name: job-1, serviceAccount: job, address: 10.0.0.8, node: a, ambient: true }}
+"#
+        ))
+        .unwrap();
+        m.normalize();
+
+        let sidecar = proxy_config(&m, &node("api-1.shop", "shop"));
+        assert!(!sidecar.listeners.is_empty() && !sidecar.route_tables.is_empty());
+        assert_eq!(sidecar.inbound.as_ref().unwrap().http_ports, [8080]);
+
+        let ambient = pb::Node {
+            role: pb::ProxyRole::AmbientWorkload.into(),
+            node_name: "a".into(),
+            ..node("api-1.shop", "shop")
+        };
+        let cfg = proxy_config(&m, &ambient);
+        assert!(
+            cfg.listeners.is_empty(),
+            "no listeners: {:?}",
+            cfg.listeners
+        );
+        assert!(cfg.route_tables.is_empty());
+        let outbound: Vec<_> = cfg
+            .outbound_services
+            .iter()
+            .map(|o| {
+                (
+                    o.port,
+                    o.protocol(),
+                    o.cluster.as_str(),
+                    o.route_table.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outbound,
+            [
+                (
+                    80,
+                    pb::Protocol::Tcp,
+                    "outbound|80||api.shop.svc.cluster.local",
+                    ""
+                ),
+                (
+                    5432,
+                    pb::Protocol::Tcp,
+                    "outbound|5432||api.shop.svc.cluster.local",
+                    ""
+                ),
+            ]
+        );
+        let inbound = cfg.inbound.unwrap();
+        assert!(inbound.http_ports.is_empty() && inbound.jwt_issuers.is_empty());
+        assert_eq!(
+            inbound.access_policies.len(),
+            1,
+            "the pod's labels select its policies"
+        );
+        assert!(!cfg.mesh_endpoints.is_empty());
+        let local = plexus_proxy::config::Config::try_from(proxy_config(&m, &ambient)).unwrap();
+        assert!(!local.inbound.checks_requests(8080));
+
+        let node_cfg = proxy_config(
+            &m,
+            &pb::Node {
+                role: pb::ProxyRole::Node.into(),
+                node_name: "a".into(),
+                ..Default::default()
+            },
+        );
+        let listed: Vec<_> = node_cfg
+            .ambient_workloads
+            .iter()
+            .map(|w| {
+                (
+                    w.namespace.as_str(),
+                    w.pod_name.as_str(),
+                    w.address.as_str(),
+                    w.service_account.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("alpha", "job-1", "10.0.0.8", "job"),
+                ("shop", "api-1", "10.0.0.5", "api")
+            ]
+        );
+        assert!(node_cfg.clusters.is_empty() && node_cfg.inbound.is_none());
     }
 }

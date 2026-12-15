@@ -72,7 +72,7 @@ pub async fn sniff(stream: &mut TcpStream) -> std::io::Result<Sniffed> {
     }
 }
 
-fn count(state: &ProxyState, listener: &str, mtls: &str, peer: &str) {
+pub(crate) fn count(state: &ProxyState, listener: &str, mtls: &str, peer: &str) {
     state
         .metrics
         .tcp_connections
@@ -205,7 +205,7 @@ pub async fn handle(
 /// Relay until either side closes, or until a new config no longer admits this
 /// connection (an access policy now refuses it, or plaintext under STRICT), or
 /// its port is now checked per request, so the client reconnects and gets that.
-async fn relay<A, B>(
+pub(crate) async fn relay<A, B>(
     state: &ProxyState,
     listener: &str,
     peer: Option<&str>,

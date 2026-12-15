@@ -104,6 +104,7 @@ pub fn canonical(cfg: ProxyConfig) -> ProxyConfig {
         external_destinations: sorted(cfg.external_destinations, external_destination_key),
         inbound: Some(cfg.inbound.unwrap_or_default()),
         outbound_policy: cfg.outbound_policy,
+        ambient_workloads: cfg.ambient_workloads,
     }
 }
 
@@ -205,6 +206,8 @@ pub fn apply(base: &ProxyConfig, delta: &ConfigDelta) -> Result<ProxyConfig, Str
                 .unwrap_or_default(),
         ),
         outbound_policy: delta.outbound_policy.unwrap_or(base.outbound_policy),
+        // Node streams, the only ones with workloads, never get deltas.
+        ambient_workloads: base.ambient_workloads.clone(),
     })
 }
 
@@ -279,6 +282,7 @@ mod tests {
                 ..Default::default()
             }),
             outbound_policy: OutboundPolicy::AllowAny.into(),
+            ambient_workloads: Vec::new(),
         }
     }
 
@@ -524,6 +528,7 @@ mod tests {
                         external_destinations,
                         inbound,
                         outbound_policy,
+                        ambient_workloads: Vec::new(),
                     },
                 )
         }

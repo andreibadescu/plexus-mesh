@@ -149,6 +149,7 @@ async fn run(a: RunArgs) -> Result<()> {
         labels: Vec::new(),
         service_account: String::new(),
         accepts_deltas: true,
+        ..Default::default()
     };
     plexus_proxy::run(
         ProxyOptions {
@@ -172,6 +173,7 @@ async fn run(a: RunArgs) -> Result<()> {
                 tunnel_idle_timeout: Some(Duration::from_secs(a.gateway_tunnel_idle_seconds))
                     .filter(|t| !t.is_zero()),
             },
+            h2_limits: plexus_proxy::Http2Limits::default(),
         },
         shutdown_signal(),
     )

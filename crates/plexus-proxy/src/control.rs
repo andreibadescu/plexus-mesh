@@ -16,8 +16,8 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use crate::ProxyState;
 use crate::config::Config;
 
-const MIN_BACKOFF: Duration = Duration::from_millis(200);
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
+pub(crate) const MIN_BACKOFF: Duration = Duration::from_millis(200);
+pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Where the workload token comes from. Files are re-read on every call
 /// because kubelet rotates projected tokens.
@@ -38,7 +38,7 @@ impl TokenSource {
         }
     }
 
-    fn authorize<T>(&self, req: &mut tonic::Request<T>) -> Result<()> {
+    pub(crate) fn authorize<T>(&self, req: &mut tonic::Request<T>) -> Result<()> {
         let value = format!("Bearer {}", self.read()?)
             .parse()
             .map_err(|_| anyhow!("token is not a valid header value"))?;
@@ -67,9 +67,12 @@ pub async fn fetch_cert(
     ttl: Duration,
 ) -> Result<()> {
     let (key, csr) = generate_csr(&[])?;
+    let pod = state.pod.clone().unwrap_or_default();
     let mut req = tonic::Request::new(SignRequest {
         csr_pem: csr,
         ttl_seconds: u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX),
+        namespace: pod.namespace,
+        pod_name: pod.name,
     });
     token.authorize(&mut req)?;
     let resp = CertificatesClient::new(channel.clone())

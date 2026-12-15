@@ -5,6 +5,7 @@ pub mod authz;
 pub mod cluster;
 pub mod config;
 pub mod control;
+pub mod dial;
 pub mod egress;
 pub mod gateway;
 pub mod http;
@@ -13,6 +14,7 @@ pub mod inbound_http;
 pub mod iptables;
 pub mod listener;
 pub mod metrics;
+pub mod node;
 pub mod router;
 
 use std::collections::{HashMap, HashSet};
@@ -52,8 +54,9 @@ pub struct ProxyState {
     pub certs: Arc<CertStore>,
     /// Mesh mTLS on the inbound listener, with HTTP/2 between proxies.
     pub(crate) inbound_tls: Arc<ServerConfig>,
-    /// Mesh mTLS on egress listeners, which carry tunnels only.
-    pub(crate) egress_tls: Arc<ServerConfig>,
+    /// Mesh mTLS with `plexus-mesh` only, for listeners that carry bytes:
+    /// egress tunnels and node proxies.
+    pub(crate) mesh_tls: Arc<ServerConfig>,
     listeners: tokio::sync::Mutex<HashMap<SocketAddr, Running>>,
     /// Client TLS configs by allowed identities; the certificate is read per handshake.
     client_tls: std::sync::Mutex<HashMap<Vec<String>, Arc<rustls::ClientConfig>>>,
@@ -62,9 +65,57 @@ pub struct ProxyState {
     /// Gateway TLS credentials of the applied config, by name.
     credentials: std::sync::Mutex<HashMap<String, Arc<TlsCredential>>>,
     pub(crate) gateway_limits: GatewayLimits,
+    pub(crate) h2_limits: Http2Limits,
+    /// Where the connections this state opens come from.
+    pub(crate) source: dial::Source,
+    /// The pod a node proxy acts for, named in certificate requests.
+    pub(crate) pod: Option<PodRef>,
     /// Bumped after every applied config, so open connections can re-check policy.
     config_changes: tokio::sync::watch::Sender<u64>,
     ready: AtomicBool,
+}
+
+/// Limits of the inbound HTTP/2 server between proxies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Http2Limits {
+    /// Concurrent streams per connection.
+    pub max_concurrent_streams: u32,
+    /// A connection quiet for this long is pinged.
+    pub keep_alive_interval: Duration,
+    /// A ping not answered within this closes the connection.
+    pub keep_alive_timeout: Duration,
+}
+
+impl Default for Http2Limits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_streams: 1000,
+            keep_alive_interval: Duration::from_secs(30),
+            keep_alive_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// A pod that a node proxy acts for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct PodRef {
+    pub namespace: String,
+    pub name: String,
+}
+
+/// How a [`ProxyState`] is built.
+#[derive(Debug, Clone, Default)]
+pub struct StateOptions {
+    /// Where gateway TLS credentials are read from.
+    pub cert_dir: PathBuf,
+    pub gateway_limits: GatewayLimits,
+    pub h2_limits: Http2Limits,
+    /// Metrics shared with other states; a new registry when `None`.
+    pub metrics: Option<Arc<Metrics>>,
+    /// Where the connections of this state come from.
+    pub source: dial::Source,
+    /// The pod a node proxy acts for.
+    pub pod: Option<PodRef>,
 }
 
 impl ProxyState {
@@ -73,20 +124,34 @@ impl ProxyState {
         cert_dir: PathBuf,
         gateway_limits: GatewayLimits,
     ) -> Result<Arc<Self>> {
-        let metrics = Arc::new(Metrics::default());
+        Self::with_options(
+            certs,
+            StateOptions {
+                cert_dir,
+                gateway_limits,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_options(certs: Arc<CertStore>, opts: StateOptions) -> Result<Arc<Self>> {
+        let metrics = opts.metrics.unwrap_or_default();
         Ok(Arc::new(Self {
             config: ArcSwap::from_pointee(Config::default()),
             version: ArcSwap::from_pointee(String::new()),
-            clusters: ClusterManager::new(certs.clone(), metrics.clone()),
+            clusters: ClusterManager::with_source(certs.clone(), metrics.clone(), opts.source),
             metrics,
             inbound_tls: plexus_identity::inbound_server_config(&certs)?,
-            egress_tls: plexus_identity::server_config(&certs)?,
+            mesh_tls: plexus_identity::server_config(&certs)?,
             certs,
             listeners: tokio::sync::Mutex::new(HashMap::new()),
             client_tls: std::sync::Mutex::new(HashMap::new()),
-            cert_dir,
+            cert_dir: opts.cert_dir,
             credentials: std::sync::Mutex::new(HashMap::new()),
-            gateway_limits,
+            gateway_limits: opts.gateway_limits,
+            h2_limits: opts.h2_limits,
+            source: opts.source,
+            pod: opts.pod,
             config_changes: tokio::sync::watch::channel(0).0,
             ready: AtomicBool::new(false),
         }))
@@ -230,13 +295,22 @@ pub struct ProxyOptions {
     /// Gateway TLS credentials are read from `<cert_dir>/<name>/tls.{crt,key}`.
     pub cert_dir: PathBuf,
     pub gateway_limits: GatewayLimits,
+    pub h2_limits: Http2Limits,
 }
 
 /// Run a proxy until `shutdown` resolves.
 pub async fn run(opts: ProxyOptions, shutdown: impl Future<Output = ()>) -> Result<()> {
     let certs = CertStore::new(&opts.trust_domain);
     certs.set_trust_bundle(&opts.ca_root_pem)?;
-    let state = ProxyState::new(certs, opts.cert_dir.clone(), opts.gateway_limits)?;
+    let state = ProxyState::with_options(
+        certs,
+        StateOptions {
+            cert_dir: opts.cert_dir.clone(),
+            gateway_limits: opts.gateway_limits,
+            h2_limits: opts.h2_limits,
+            ..Default::default()
+        },
+    )?;
 
     let mut tasks = vec![tokio::spawn(admin::serve(
         state.clone(),

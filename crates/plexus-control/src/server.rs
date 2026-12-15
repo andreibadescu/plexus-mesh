@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::auth::{Authenticator, authenticate};
+use crate::auth::{Authenticator, Workload, authenticate};
 use crate::model::Mesh;
 use crate::translate;
 
@@ -48,6 +48,8 @@ pub struct ProxyStatus {
     pub accepts_deltas: bool,
     /// The ProxyScope that applies, as `namespace/name`.
     pub scope: Option<String>,
+    /// For node and ambient workload streams: the node proxy's node.
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,19 +197,7 @@ impl Discovery for DiscoveryService {
         let mut node: Node = first
             .node
             .ok_or_else(|| Status::invalid_argument("first request must carry the node"))?;
-        // Never trust a proxy's own claim of its service account.
-        node.service_account = workload.service_account.clone();
-        if node.namespace != workload.namespace {
-            return Err(Status::permission_denied(format!(
-                "token for namespace {} cannot request config for namespace {}",
-                workload.namespace, node.namespace
-            )));
-        }
-        let identity = SpiffeId::new(
-            &state.trust_domain,
-            &workload.namespace,
-            &workload.service_account,
-        );
+        let identity = bind_node(&state, &workload, &mut node)?;
         let stream_id = state.next_stream.fetch_add(1, Ordering::Relaxed);
         state
             .proxies
@@ -225,6 +215,7 @@ impl Discovery for DiscoveryService {
                     last_nack: None,
                     accepts_deltas: node.accepts_deltas,
                     scope: None,
+                    node: Some(node.node_name.clone()).filter(|n| !n.is_empty()),
                 },
             );
         state.metrics.connected.inc();
@@ -251,6 +242,99 @@ impl Discovery for DiscoveryService {
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+}
+
+/// The node of a node proxy: a caller authenticated as the node proxy service
+/// account of the root namespace with a token bound to a node.
+fn node_proxy_node(mesh: &Mesh, workload: &Workload) -> Result<String, Status> {
+    match &workload.node {
+        Some(node)
+            if workload.namespace == mesh.settings.root_namespace
+                && workload.service_account == translate::NODE_PROXY_SERVICE_ACCOUNT =>
+        {
+            Ok(node.clone())
+        }
+        _ => Err(Status::permission_denied(
+            "only a node proxy bound to a node may act for ambient workloads",
+        )),
+    }
+}
+
+/// The ambient pod `namespace/pod` that the node proxy of `workload` may act for.
+fn ambient_pod(
+    mesh: &Mesh,
+    workload: &Workload,
+    namespace: &str,
+    pod: &str,
+) -> Result<(String, crate::model::Workload), Status> {
+    let node = node_proxy_node(mesh, workload)?;
+    let Some(w) = translate::ambient_workload(mesh, &node, namespace, pod).cloned() else {
+        return Err(Status::permission_denied(format!(
+            "{namespace}/{pod} is not an ambient workload of node {node}"
+        )));
+    };
+    Ok((node, w))
+}
+
+/// Check what `node` asks for against the authenticated `workload`, fill in
+/// the fields the control plane decides, and return the stream's identity.
+fn bind_node(
+    state: &ControlState,
+    workload: &Workload,
+    node: &mut Node,
+) -> Result<SpiffeId, Status> {
+    let role = pb::ProxyRole::try_from(node.role)
+        .map_err(|_| Status::invalid_argument(format!("unknown proxy role {}", node.role)))?;
+    let td = &state.trust_domain;
+    match role {
+        pb::ProxyRole::Unspecified => {
+            // Never trust a proxy's own claim of its service account.
+            node.service_account = workload.service_account.clone();
+            node.node_name.clear();
+            if node.namespace != workload.namespace {
+                return Err(Status::permission_denied(format!(
+                    "token for namespace {} cannot request config for namespace {}",
+                    workload.namespace, node.namespace
+                )));
+            }
+            Ok(SpiffeId::new(
+                td,
+                &workload.namespace,
+                &workload.service_account,
+            ))
+        }
+        pb::ProxyRole::Node => {
+            let mesh = state.mesh.borrow().clone();
+            node.node_name = node_proxy_node(&mesh, workload)?;
+            node.namespace = workload.namespace.clone();
+            node.service_account = workload.service_account.clone();
+            // Workload lists are small and not carried by deltas.
+            node.accepts_deltas = false;
+            Ok(SpiffeId::new(
+                td,
+                &workload.namespace,
+                &workload.service_account,
+            ))
+        }
+        pb::ProxyRole::AmbientWorkload => {
+            let mesh = state.mesh.borrow().clone();
+            let (node_name, pod) = ambient_pod(&mesh, workload, &node.namespace, &node.pod_name)?;
+            let sa = pod.service_account.unwrap_or_default();
+            node.node_name = node_name;
+            node.pod_ip = pod.address.map(|a| a.to_string()).unwrap_or_default();
+            let identity = SpiffeId::new(td, &node.namespace, &sa);
+            node.service_account = sa;
+            Ok(identity)
+        }
+    }
+}
+
+/// Whether an ambient workload stream still names an ambient pod of its node,
+/// with the service account it was opened for.
+fn still_bound(mesh: &Mesh, node: &Node) -> bool {
+    node.role() != pb::ProxyRole::AmbientWorkload
+        || translate::ambient_workload(mesh, &node.node_name, &node.namespace, &node.pod_name)
+            .is_some_and(|w| w.service_account.as_deref() == Some(node.service_account.as_str()))
 }
 
 /// A response the proxy has not answered yet.
@@ -284,10 +368,16 @@ async fn serve_stream(
         if dirty {
             dirty = false;
             let model = mesh.borrow_and_update().clone();
+            if !still_bound(&model, node) {
+                tracing::info!(proxy = %node.id, node = %node.node_name, "pod is no longer an ambient workload of the node; closing its stream");
+                return;
+            }
             let cfg = translate::proxy_config(&model, node);
             let version = translate::version(&cfg);
-            let scope =
-                translate::scope_for(&model, node).map(|s| format!("{}/{}", s.namespace, s.name));
+            let scope = (node.role() != pb::ProxyRole::Node)
+                .then(|| translate::scope_for(&model, node))
+                .flatten()
+                .map(|s| format!("{}/{}", s.namespace, s.name));
             state.update(stream_id, |p| p.scope = scope);
             if version == current && base.is_none() && nonce == 0 {
                 // The proxy already runs this config.
@@ -404,11 +494,21 @@ impl Certificates for CertificateService {
             Duration::from_secs(u64::from(r.ttl_seconds))
         };
         let ttl = requested.clamp(Duration::from_secs(1), state.max_cert_ttl);
-        let id = SpiffeId::new(
-            &state.trust_domain,
-            &workload.namespace,
-            &workload.service_account,
-        );
+        let id = if r.namespace.is_empty() && r.pod_name.is_empty() {
+            SpiffeId::new(
+                &state.trust_domain,
+                &workload.namespace,
+                &workload.service_account,
+            )
+        } else {
+            let mesh = state.mesh.borrow().clone();
+            let (_, pod) = ambient_pod(&mesh, &workload, &r.namespace, &r.pod_name)?;
+            SpiffeId::new(
+                &state.trust_domain,
+                &pod.namespace,
+                pod.service_account.as_deref().unwrap_or_default(),
+            )
+        };
         let chain = state
             .ca
             .sign_workload(&r.csr_pem, &id, ttl)

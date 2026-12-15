@@ -21,6 +21,23 @@ message Node {
   string service_account = 6;
   // The proxy can apply ConfigDelta responses.
   bool accepts_deltas = 7;
+  // What the stream is for. Node and ambient workload streams are only
+  // accepted from a node proxy.
+  ProxyRole role = 8;
+  // The node of a node proxy; set by the control plane from the
+  // authenticated token, ignored from proxies.
+  string node_name = 9;
+}
+
+enum ProxyRole {
+  // A sidecar or gateway.
+  PROXY_ROLE_UNSPECIFIED = 0;
+  // A node proxy asking for the ambient workloads of its node. These streams
+  // always get complete configs.
+  PROXY_ROLE_NODE = 1;
+  // A node proxy asking for the config of one ambient workload of its node,
+  // named by namespace and pod_name.
+  PROXY_ROLE_AMBIENT_WORKLOAD = 2;
 }
 
 message Label {
@@ -86,6 +103,18 @@ message ProxyConfig {
   repeated ExternalDestination external_destinations = 7;
   // What happens to captured connections to unknown destinations.
   OutboundPolicy outbound_policy = 8;
+  // Node streams only: the ambient workloads of the node, by namespace and
+  // pod name. Not carried by deltas.
+  repeated AmbientWorkload ambient_workloads = 9;
+}
+
+// A pod whose traffic the node proxy carries.
+message AmbientWorkload {
+  string namespace = 1;
+  string pod_name = 2;
+  // The pod's IP address.
+  string address = 3;
+  string service_account = 4;
 }
 
 enum OutboundPolicy {

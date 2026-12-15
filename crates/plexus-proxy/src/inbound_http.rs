@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use http::header::{AUTHORIZATION, HOST, TE, WWW_AUTHENTICATE};
+use http::header::{AUTHORIZATION, HOST, WWW_AUTHENTICATE};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -23,7 +23,7 @@ use crate::ProxyState;
 use crate::authz::{RequestAttrs, authorize};
 use crate::cluster::{Body, BoxError};
 use crate::config::{InboundCfg, MtlsMode};
-use crate::http::{local_reply, strip_hop_by_hop};
+use crate::http::{accept_trailers, local_reply, strip_hop_by_hop, wants_trailers};
 use crate::metrics::{ClusterLabels, ListenerLabels, RequestLabels};
 
 /// One accepted inbound connection whose requests are checked one by one.
@@ -270,6 +270,7 @@ pub async fn serve<IO>(
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let (listener, peer, port) = (conn.listener.clone(), conn.peer.clone(), conn.port);
+    let h2_limits = state.h2_limits;
     let ctx = Arc::new(Ctx {
         app: AppClient::new(SocketAddr::from((Ipv4Addr::LOCALHOST, conn.port))),
         conn,
@@ -289,8 +290,13 @@ pub async fn serve<IO>(
                 .await
         }),
         Protocol::BetweenProxies => Box::pin(async move {
+            let limits = h2_limits;
             hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .timer(hyper_util::rt::TokioTimer::new())
                 .max_header_list_size(crate::cluster::MAX_HEADER_LIST_SIZE)
+                .max_concurrent_streams(limits.max_concurrent_streams)
+                .keep_alive_interval(Some(limits.keep_alive_interval))
+                .keep_alive_timeout(limits.keep_alive_timeout)
                 .serve_connection(io, service)
                 .await
                 .map_err(Into::into)
@@ -566,14 +572,7 @@ pub(crate) fn check_request<B>(
 
 async fn forward(ctx: &Ctx, req: Request<Incoming>, path: &str) -> Response<Body> {
     let (mut parts, body) = req.into_parts();
-    let wants_trailers = parts
-        .headers
-        .get(TE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("trailers"))
-        });
+    let wants_trailers = wants_trailers(&parts.headers);
     strip_hop_by_hop(&mut parts.headers);
     let path_and_query = match parts.uri.query() {
         Some(q) => format!("{path}?{q}"),
@@ -581,9 +580,7 @@ async fn forward(ctx: &Ctx, req: Request<Incoming>, path: &str) -> Response<Body
     };
     let uri = if parts.version == Version::HTTP_2 && !ctx.app_http1 {
         if wants_trailers {
-            parts
-                .headers
-                .insert(TE, HeaderValue::from_static("trailers"));
+            accept_trailers(&mut parts.headers, Version::HTTP_2);
         }
         let authority = parts
             .uri
@@ -611,6 +608,9 @@ async fn forward(ctx: &Ctx, req: Request<Incoming>, path: &str) -> Response<Body
                 return local_reply(StatusCode::BAD_REQUEST, "invalid request target");
             };
             parts.headers.insert(HOST, host);
+        }
+        if wants_trailers {
+            accept_trailers(&mut parts.headers, Version::HTTP_11);
         }
         parts.version = Version::HTTP_11;
         path_and_query.parse::<Uri>().map_err(Into::into)

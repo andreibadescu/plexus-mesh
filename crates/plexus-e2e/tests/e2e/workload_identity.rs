@@ -19,6 +19,7 @@ async fn sign(
     let mut req = tonic::Request::new(SignRequest {
         csr_pem: csr,
         ttl_seconds: 600,
+        ..Default::default()
     });
     req.metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());

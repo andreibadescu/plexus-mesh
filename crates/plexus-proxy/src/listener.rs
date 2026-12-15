@@ -152,7 +152,7 @@ async fn outbound(
     state: Arc<ProxyState>,
     cfg: &ListenerCfg,
     original: Option<SocketAddr>,
-    mut stream: TcpStream,
+    stream: TcpStream,
 ) {
     let Some(dst) = original.or_else(|| original_dst(&stream)) else {
         tracing::debug!(listener = %cfg.name, "no original destination; closing");
@@ -162,28 +162,37 @@ async fn outbound(
         // Connected straight to the capture port: forwarding would loop.
         return;
     }
+    route_captured(state, &cfg.name, dst, stream).await;
+}
+
+/// Send a captured connection for `dst` where the config says: services,
+/// meshed pods, service endpoints, external hosts, or unknown destinations.
+pub(crate) async fn route_captured(
+    state: Arc<ProxyState>,
+    listener: &str,
+    dst: SocketAddr,
+    mut stream: TcpStream,
+) {
     let snapshot = state.config.load_full();
     match capture_route(&snapshot, dst) {
         CaptureRoute::Service(OutboundTarget::Http { route_table }) => {
             let ctx = Arc::new(HttpCtx {
-                listener: cfg.name.clone(),
+                listener: listener.to_owned(),
                 route_table,
                 edge: None,
             });
             http::serve(state, ctx, stream).await;
         }
         CaptureRoute::Service(OutboundTarget::Tcp { cluster }) => {
-            tcp_to_cluster(&state, &cfg.name, &cluster, stream).await
+            tcp_to_cluster(&state, listener, &cluster, stream).await
         }
-        CaptureRoute::MeshEndpoint(ids) => {
-            mesh_endpoint(&state, &cfg.name, dst, &ids, stream).await
-        }
-        CaptureRoute::ServiceEndpoint => passthrough(&state, &cfg.name, dst, stream, &[]).await,
+        CaptureRoute::MeshEndpoint(ids) => mesh_endpoint(&state, listener, dst, &ids, stream).await,
+        CaptureRoute::ServiceEndpoint => passthrough(&state, listener, dst, stream, &[]).await,
         CaptureRoute::ExternalPort => {
             let (host, prefix) = match crate::egress::read_host(&mut stream).await {
                 Ok(read) => read,
                 Err(e) => {
-                    tracing::debug!(listener = %cfg.name, error = %e, "reading the host failed");
+                    tracing::debug!(listener, error = %e, "reading the host failed");
                     return;
                 }
             };
@@ -195,12 +204,12 @@ async fn outbound(
             });
             match target {
                 Some(t) => {
-                    crate::egress::relay_captured(&state, &cfg.name, t, stream, &prefix).await
+                    crate::egress::relay_captured(&state, listener, t, stream, &prefix).await
                 }
-                None => unknown(&state, &snapshot, &cfg.name, dst, stream, &prefix).await,
+                None => unknown(&state, &snapshot, listener, dst, stream, &prefix).await,
             }
         }
-        CaptureRoute::Unknown => unknown(&state, &snapshot, &cfg.name, dst, stream, &[]).await,
+        CaptureRoute::Unknown => unknown(&state, &snapshot, listener, dst, stream, &[]).await,
     }
 }
 
@@ -268,7 +277,11 @@ async fn passthrough(
     prefix: &[u8],
 ) {
     use tokio::io::AsyncWriteExt;
-    let connect = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(dst)).await;
+    let connect = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::dial::connect(state.source, dst),
+    )
+    .await;
     match connect {
         Ok(Ok(mut upstream)) => {
             if upstream.write_all(prefix).await.is_err() {
@@ -297,7 +310,7 @@ async fn mesh_endpoint(
         }
     };
     let connect = async {
-        let tcp = TcpStream::connect(dst).await?;
+        let tcp = crate::dial::connect(state.source, dst).await?;
         let _ = tcp.set_nodelay(true);
         tokio_rustls::TlsConnector::from(tls)
             .connect(

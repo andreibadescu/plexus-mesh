@@ -24,6 +24,10 @@ tokens:
   - { token: web-token, namespace: shop, serviceAccount: web }
   - { token: ingress-token, namespace: edge, serviceAccount: ingress }
   - { token: egress-token, namespace: egress, serviceAccount: egress }
+  - { token: node-a-token, namespace: plexus-system, serviceAccount: plexus-node, node: a }
+  - { token: node-b-token, namespace: plexus-system, serviceAccount: plexus-node, node: b }
+  - { token: unbound-node-token, namespace: plexus-system, serviceAccount: plexus-node }
+  - { token: demo-node-token, namespace: demo, serviceAccount: plexus-node, node: a }
 ";
 
 /// A free port for config-declared listeners. Ports come from a per-process
@@ -253,6 +257,7 @@ impl Mesh {
             app_probes: Default::default(),
             cert_dir: self.dir.join("certs"),
             gateway_limits: Default::default(),
+            h2_limits: Default::default(),
         }
     }
 
