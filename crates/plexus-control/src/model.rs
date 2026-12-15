@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::crd::{
-    AccessPolicySpec, DestinationPolicySpec, GatewaySpec, JwtPolicySpec, MtlsPolicySpec,
-    TrafficRouteSpec,
+    AccessPolicySpec, DestinationPolicySpec, ExternalServiceSpec, GatewaySpec, JwtPolicySpec,
+    MtlsPolicySpec, TrafficRouteSpec,
 };
 
 #[derive(
@@ -21,6 +21,20 @@ pub enum MtlsMode {
     Strict,
 }
 
+/// What sidecars do with captured connections to unknown destinations.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OutboundPolicy {
+    /// Pass them through.
+    #[default]
+    AllowAny,
+    /// Close them: only services, mesh and service endpoints and
+    /// ExternalServices are reachable.
+    RegistryOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MeshSettings {
@@ -31,6 +45,7 @@ pub struct MeshSettings {
     pub capture: bool,
     /// Namespace whose policies apply mesh-wide.
     pub root_namespace: String,
+    pub outbound_policy: OutboundPolicy,
 }
 
 impl Default for MeshSettings {
@@ -41,6 +56,7 @@ impl Default for MeshSettings {
             mtls_mode: MtlsMode::Permissive,
             capture: false,
             root_namespace: "plexus-system".into(),
+            outbound_policy: OutboundPolicy::AllowAny,
         }
     }
 }
@@ -166,6 +182,21 @@ pub struct LocalProxy {
     pub listeners: Vec<LocalListener>,
     #[serde(default)]
     pub inbound: Vec<LocalInbound>,
+    /// Outbound capture listeners with a fixed original destination.
+    #[serde(default)]
+    pub captures: Vec<LocalCapture>,
+}
+
+/// A listener that treats every connection as captured on its way to
+/// `original_destination`, as iptables capture would.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCapture {
+    pub name: String,
+    #[serde(default = "localhost")]
+    pub address: String,
+    pub port: u16,
+    pub original_destination: std::net::SocketAddr,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,6 +256,8 @@ pub struct Mesh {
     pub jwt_policies: Vec<Named<JwtPolicySpec>>,
     #[serde(default)]
     pub gateways: Vec<Named<GatewaySpec>>,
+    #[serde(default)]
+    pub external_services: Vec<Named<ExternalServiceSpec>>,
     /// Meshed pods and their labels (filled by the Kubernetes source).
     #[serde(default)]
     pub workloads: Vec<Workload>,
@@ -247,6 +280,13 @@ pub struct Workload {
     /// The pod runs a gateway proxy (annotation `plexus.dev/inject: gateway`).
     #[serde(default)]
     pub gateway: bool,
+    /// The pod is ready and not being deleted.
+    #[serde(default = "yes")]
+    pub ready: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Mesh {
@@ -289,6 +329,8 @@ impl Mesh {
         self.jwt_policies
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.gateways
+            .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        self.external_services
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         self.workloads
             .sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));

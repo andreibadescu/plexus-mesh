@@ -2,23 +2,23 @@
 
 ## 1. API and model
 
-- [ ] 1.1 `ExternalService` CRD, `EGRESS` Gateway listeners and
+- [x] 1.1 `ExternalService` CRD, `EGRESS` Gateway listeners and
   `AccessRule.hosts`; regenerate `deploy/crds.yaml`
-- [ ] 1.2 Proto: external destinations, outbound policy, egress listener, capture
+- [x] 1.2 Proto: external destinations, outbound policy, egress listener, capture
   destination and rule hosts; model with outbound policy, workload readiness and
   local capture listeners
-- [ ] 1.3 Kubernetes source and RBAC for ExternalServices and pod readiness;
+- [x] 1.3 Kubernetes source and RBAC for ExternalServices and pod readiness;
   unit tests
 
 ## 2. Control plane
 
-- [ ] 2.1 Translate the registry, gateway clusters, egress listeners, the
+- [x] 2.1 Translate the registry, gateway clusters, egress listeners, the
   outbound policy and capture listeners; unit tests
 
 ## 3. Proxy
 
-- [ ] 3.1 Config conversion and host conditions in access policies; unit tests
-- [ ] 3.2 Host name reading from HTTP and TLS; unit tests
+- [x] 3.1 Config conversion and host conditions in access policies; unit tests
+- [x] 3.2 Host name reading from HTTP and TLS; unit tests
 - [ ] 3.3 Capture of external destinations through a gateway or directly, and
   the registry-only policy
 - [ ] 3.4 Egress listeners: mTLS, CONNECT tunnels and policy checks

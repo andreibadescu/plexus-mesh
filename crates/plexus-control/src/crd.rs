@@ -227,6 +227,11 @@ pub struct AccessRule {
     /// Every listed header must match. Checked per request.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, Vec<String>>,
+    /// Destination host names: exact, `*.suffix` or `*`. Checked per request
+    /// against the Host without its port, and at egress gateway listeners
+    /// against the host of each tunnel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 impl AccessRule {
@@ -235,6 +240,7 @@ impl AccessRule {
         !self.methods.is_empty()
             || !self.paths.is_empty()
             || !self.headers.is_empty()
+            || !self.hosts.is_empty()
             || self.from.iter().any(|s| !s.request_principals.is_empty())
     }
 }
@@ -330,12 +336,14 @@ pub struct GatewaySpec {
 pub struct GatewayListener {
     pub name: String,
     /// Port on the gateway pod. One listener per port: a later Gateway's listener
-    /// on a port already in use is skipped.
+    /// on a port already in use is skipped. Only the first `EGRESS` listener of a
+    /// Gateway is used.
     #[schemars(range(min = 1))]
     pub port: u16,
     #[serde(default)]
     pub protocol: GatewayProtocol,
-    /// Host names served: exact, `*.suffix` or `*`. Empty serves every host.
+    /// Host names served: exact, `*.suffix` or `*`. Empty serves every host. On
+    /// an `EGRESS` listener, the ExternalService hosts it connects to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
     /// Required for HTTPS.
@@ -349,6 +357,9 @@ pub enum GatewayProtocol {
     #[default]
     Http,
     Https,
+    /// Tunnels from sidecars, over mesh mTLS, to the ExternalServices that name
+    /// this Gateway as their egress gateway.
+    Egress,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
@@ -358,6 +369,51 @@ pub struct GatewayTls {
     /// (`/etc/plexus/certs`) that holds `tls.crt` and `tls.key`: mount the TLS
     /// Secret there. Lowercase letters, digits, `-` and `.`.
     pub credential_name: String,
+}
+
+/// Hosts outside the mesh that workloads call by name, directly or through an
+/// egress gateway.
+#[derive(CustomResource, Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[kube(
+    group = "mesh.plexus.dev",
+    version = "v1alpha1",
+    kind = "ExternalService",
+    namespaced,
+    shortname = "es"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalServiceSpec {
+    /// DNS names, as clients use them. Each host and port belongs to the first
+    /// ExternalService in namespace and name order that lists it.
+    pub hosts: Vec<String>,
+    pub ports: Vec<ExternalPort>,
+    /// IP addresses to connect to instead of resolving the host names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    /// Gateway whose `EGRESS` listener carries this traffic: `name` (in this
+    /// namespace) or `namespace/name`. Without it, sidecars connect directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_gateway: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalPort {
+    #[serde(default)]
+    pub name: String,
+    #[schemars(range(min = 1))]
+    pub port: u16,
+    pub protocol: ExternalProtocol,
+}
+
+/// How a sidecar learns the host of a captured connection.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExternalProtocol {
+    /// Plaintext HTTP/1: the Host of the first request.
+    Http,
+    /// The application's own TLS: the server name of its ClientHello.
+    Tls,
 }
 
 /// Every CRD manifest, as written to `deploy/crds.yaml`.
@@ -371,6 +427,7 @@ pub fn manifests() -> anyhow::Result<String> {
         MtlsPolicy::crd(),
         JwtPolicy::crd(),
         Gateway::crd(),
+        ExternalService::crd(),
     ] {
         out.push_str("---\n");
         out.push_str(&serde_yaml::to_string(&crd)?);

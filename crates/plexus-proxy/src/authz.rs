@@ -23,6 +23,36 @@ pub struct RequestAttrs<'a> {
     pub headers: &'a HeaderMap,
     /// Set for a verified JWT with a subject.
     pub principal: Option<RequestPrincipal<'a>>,
+    /// The Host without its port, lowercase; empty without a Host.
+    pub host: &'a str,
+}
+
+/// What a check knows beyond the peer and the port.
+#[derive(Debug, Clone, Copy)]
+enum Details<'a> {
+    /// Nothing: a connection.
+    Connection,
+    /// The destination host of a tunnel at an egress listener.
+    Tunnel(&'a str),
+    /// An HTTP request checked on its own.
+    Request(&'a RequestAttrs<'a>),
+}
+
+impl<'a> Details<'a> {
+    fn request(self) -> Option<&'a RequestAttrs<'a>> {
+        match self {
+            Self::Request(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn host(self) -> Option<&'a str> {
+        match self {
+            Self::Connection => None,
+            Self::Tunnel(h) => Some(h),
+            Self::Request(r) => Some(r.host),
+        }
+    }
 }
 
 /// A `requestPrincipals` pattern, resolved against the workload's trusted issuers
@@ -91,6 +121,17 @@ fn any_match(patterns: &[String], value: &str) -> bool {
     patterns.iter().any(|p| pattern_matches(p, value))
 }
 
+/// A lowercase host pattern: exact, `*.suffix` (a longer host ending in
+/// `.suffix`) or `*` for any host.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    pattern == "*"
+        || pattern == host
+        || pattern.strip_prefix('*').is_some_and(|suffix| {
+            suffix.starts_with('.') && host.len() > suffix.len() && host.ends_with(suffix)
+        })
+}
+
 /// Without request details (`req` is `None`) `requestPrincipals` is not evaluated.
 fn source_matches(
     s: &AccessSourceCfg,
@@ -140,17 +181,21 @@ fn request_matches(r: &AccessRuleCfg, deny: bool, req: &RequestAttrs<'_>) -> boo
             .all(|h| header_matches(&h.values, req.headers, &h.name, deny))
 }
 
-/// Without request details, a rule with request fields fails closed: an ALLOW
-/// rule matches nothing, and a DENY rule ignores its request fields.
+/// Fields a check cannot see fail closed: an ALLOW rule that names them
+/// matches nothing, and a DENY rule ignores them. Connections and tunnels have
+/// no methods, paths, headers or request principals; connections have no host.
 fn rule_matches(
     r: &AccessRuleCfg,
     deny: bool,
     peer: Option<&str>,
     namespace: Option<&str>,
     port: u16,
-    req: Option<&RequestAttrs<'_>>,
+    details: Details<'_>,
 ) -> bool {
-    if req.is_none() && !deny && r.has_request_fields() {
+    let req = details.request();
+    let host = details.host();
+    let unknown = (req.is_none() && r.has_http_fields()) || (host.is_none() && !r.hosts.is_empty());
+    if unknown && !deny {
         return false;
     }
     (r.ports.is_empty() || r.ports.contains(&port))
@@ -159,6 +204,32 @@ fn rule_matches(
                 .iter()
                 .any(|s| source_matches(s, peer, namespace, req)))
         && req.is_none_or(|q| request_matches(r, deny, q))
+        && host.is_none_or(|h| r.hosts.is_empty() || r.hosts.iter().any(|p| host_matches(p, h)))
+}
+
+fn decide(
+    policies: &[AccessPolicyCfg],
+    peer: Option<&str>,
+    port: u16,
+    details: Details<'_>,
+) -> Result<(), String> {
+    let namespace = peer
+        .and_then(|p| p.parse::<SpiffeId>().ok())
+        .map(|id| id.namespace);
+    let matches = |p: &AccessPolicyCfg| {
+        p.rules
+            .iter()
+            .any(|r| rule_matches(r, p.deny, peer, namespace.as_deref(), port, details))
+    };
+    if let Some(p) = policies.iter().find(|p| p.deny && matches(p)) {
+        return Err(format!("denied by {}", p.name));
+    }
+    let mut allows = policies.iter().filter(|p| !p.deny).peekable();
+    if allows.peek().is_none() || allows.any(matches) {
+        Ok(())
+    } else {
+        Err("no ALLOW policy matched".into())
+    }
 }
 
 /// Decide whether a connection or request from `peer` (a SPIFFE ID, or `None`
@@ -171,23 +242,23 @@ pub fn authorize(
     port: u16,
     req: Option<&RequestAttrs<'_>>,
 ) -> Result<(), String> {
-    let namespace = peer
-        .and_then(|p| p.parse::<SpiffeId>().ok())
-        .map(|id| id.namespace);
-    let matches = |p: &AccessPolicyCfg| {
-        p.rules
-            .iter()
-            .any(|r| rule_matches(r, p.deny, peer, namespace.as_deref(), port, req))
-    };
-    if let Some(p) = policies.iter().find(|p| p.deny && matches(p)) {
-        return Err(format!("denied by {}", p.name));
-    }
-    let mut allows = policies.iter().filter(|p| !p.deny).peekable();
-    if allows.peek().is_none() || allows.any(matches) {
-        Ok(())
-    } else {
-        Err("no ALLOW policy matched".into())
-    }
+    decide(
+        policies,
+        peer,
+        port,
+        req.map_or(Details::Connection, Details::Request),
+    )
+}
+
+/// Decide whether a tunnel from `peer` to `host` on `port` is admitted at an
+/// egress listener.
+pub fn authorize_tunnel(
+    policies: &[AccessPolicyCfg],
+    peer: Option<&str>,
+    port: u16,
+    host: &str,
+) -> Result<(), String> {
+    decide(policies, peer, port, Details::Tunnel(host))
 }
 
 #[cfg(test)]
@@ -232,6 +303,7 @@ mod tests {
             path,
             headers,
             principal,
+            host: "",
         }
     }
 
@@ -549,5 +621,65 @@ mod tests {
             authorize(&any_peer, None, 80, None).is_ok(),
             "an empty rule matches everything"
         );
+    }
+
+    /// Scenario: Host conditions match requests and tunnels
+    #[test]
+    fn host_conditions_match_requests_and_tunnels() {
+        let hosts = |h: &[&str]| AccessRuleCfg {
+            hosts: strings(h),
+            ..Default::default()
+        };
+        let allow = [policy(
+            false,
+            vec![hosts(&["api.example.com", "*.example.org"])],
+        )];
+        let empty = HeaderMap::new();
+        let host = crate::egress::host_of("API.Example.com:8080").unwrap();
+        let request = |host: &'static str| RequestAttrs {
+            host,
+            ..get("/", &empty, None)
+        };
+        let with_port = RequestAttrs {
+            host: &host,
+            ..get("/", &empty, None)
+        };
+        assert!(authorize(&allow, None, 80, Some(&with_port)).is_ok());
+        assert!(authorize(&allow, None, 80, Some(&request("a.b.example.org"))).is_ok());
+        for refused in ["example.org", "evilexample.org", "api.example.com.evil", ""] {
+            assert!(
+                authorize(&allow, None, 80, Some(&request(refused))).is_err(),
+                "{refused:?}"
+            );
+        }
+        assert!(authorize_tunnel(&allow, Some(CLIENT), 443, "api.example.com").is_ok());
+        assert!(authorize_tunnel(&allow, Some(CLIENT), 443, "API.EXAMPLE.COM").is_ok());
+        assert!(authorize_tunnel(&allow, Some(CLIENT), 443, "other.example.com").is_err());
+        let any = [policy(false, vec![hosts(&["*"])])];
+        assert!(authorize_tunnel(&any, Some(CLIENT), 443, "anything.test").is_ok());
+
+        // Tunnels carry no paths: an ALLOW rule with one admits none, and a
+        // DENY rule with one refuses tunnels to its hosts.
+        let with_path = AccessRuleCfg {
+            paths: strings(&["/public/*"]),
+            ..hosts(&["api.example.com"])
+        };
+        let allow_path = [policy(false, vec![with_path.clone()])];
+        assert!(authorize_tunnel(&allow_path, Some(CLIENT), 443, "api.example.com").is_err());
+        let deny_path = [
+            policy(true, vec![with_path]),
+            policy(false, vec![hosts(&["*"])]),
+        ];
+        assert!(authorize_tunnel(&deny_path, Some(CLIENT), 443, "api.example.com").is_err());
+        assert!(authorize_tunnel(&deny_path, Some(CLIENT), 443, "other.example.com").is_ok());
+
+        // Connections have no host: an ALLOW rule with hosts matches nothing,
+        // and a DENY rule with hosts refuses.
+        assert!(authorize(&allow, Some(CLIENT), 80, None).is_err());
+        let deny_hosts = [policy(true, vec![hosts(&["api.example.com"])])];
+        assert!(authorize(&deny_hosts, Some(CLIENT), 80, None).is_err());
+        assert!(authorize_tunnel(&deny_hosts, Some(CLIENT), 443, "other.example.com").is_ok());
+        assert!(hosts(&["a"]).has_request_fields());
+        assert!(!hosts(&["a"]).has_http_fields());
     }
 }

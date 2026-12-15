@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use plexus_control::model::MtlsMode;
+use plexus_control::model::{MtlsMode, OutboundPolicy};
 use plexus_control::{KubeOptions, Listeners, LocalOptions};
 use tokio::net::TcpListener;
 
@@ -62,6 +62,12 @@ enum Mode {
     Strict,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Outbound {
+    AllowAny,
+    RegistryOnly,
+}
+
 #[derive(Parser)]
 struct KubeArgs {
     #[command(flatten)]
@@ -83,6 +89,14 @@ struct KubeArgs {
         default_value = "permissive"
     )]
     mtls_mode: Mode,
+    /// What sidecars do with captured connections to unknown destinations.
+    #[arg(
+        long,
+        env = "PLEXUS_OUTBOUND_POLICY",
+        value_enum,
+        default_value = "allow-any"
+    )]
+    outbound_policy: Outbound,
     #[arg(long, env = "PLEXUS_PROXY_IMAGE")]
     proxy_image: String,
     #[arg(long, env = "PLEXUS_IMAGE_PULL_POLICY", default_value = "IfNotPresent")]
@@ -142,6 +156,10 @@ async fn run(cmd: Command) -> Result<()> {
                     mtls_mode: match a.mtls_mode {
                         Mode::Permissive => MtlsMode::Permissive,
                         Mode::Strict => MtlsMode::Strict,
+                    },
+                    outbound_policy: match a.outbound_policy {
+                        Outbound::AllowAny => OutboundPolicy::AllowAny,
+                        Outbound::RegistryOnly => OutboundPolicy::RegistryOnly,
                     },
                     max_cert_ttl: Duration::from_secs(a.common.max_cert_ttl),
                     proxy_image: a.proxy_image,

@@ -50,6 +50,38 @@ message ProxyConfig {
   InboundPolicy inbound = 5;
   // Meshed pod addresses; captured connections to them use mesh mTLS at L4.
   repeated MeshEndpoint mesh_endpoints = 6;
+  // Hosts outside the mesh that captured connections reach by name.
+  repeated ExternalDestination external_destinations = 7;
+  // What happens to captured connections to unknown destinations.
+  OutboundPolicy outbound_policy = 8;
+}
+
+enum OutboundPolicy {
+  OUTBOUND_POLICY_UNSPECIFIED = 0;
+  // Unknown destinations pass through.
+  OUTBOUND_POLICY_ALLOW_ANY = 1;
+  // Only services, mesh and service endpoints and external destinations.
+  OUTBOUND_POLICY_REGISTRY_ONLY = 2;
+}
+
+enum ExternalProtocol {
+  EXTERNAL_PROTOCOL_UNSPECIFIED = 0;
+  // The host comes from the Host of the first HTTP/1 request.
+  EXTERNAL_PROTOCOL_HTTP = 1;
+  // The host comes from the server name of the TLS ClientHello.
+  EXTERNAL_PROTOCOL_TLS = 2;
+}
+
+message ExternalDestination {
+  // Lowercase DNS name.
+  string host = 1;
+  uint32 port = 2;
+  ExternalProtocol protocol = 3;
+  // IP addresses to connect to instead of resolving the host.
+  repeated string addresses = 4;
+  // Sidecars: cluster of the egress gateway pods to tunnel through; empty
+  // connects directly.
+  string gateway_cluster = 5;
 }
 
 message MeshEndpoint {
@@ -76,6 +108,7 @@ message Listener {
     OutboundCaptureListener outbound_capture = 6;
     InboundListener inbound = 7;
     GatewayListener gateway = 8;
+    EgressListener egress = 9;
   }
 }
 
@@ -87,7 +120,11 @@ message TcpListener {
   string cluster = 1;
 }
 
-message OutboundCaptureListener {}
+message OutboundCaptureListener {
+  // "ip:port" to use as the original destination of every connection, for
+  // proxies without iptables; empty reads it from the socket.
+  string original_destination = 1;
+}
 
 // Requests from outside the mesh: checked against the gateway workload's
 // policies, then routed by host.
@@ -96,6 +133,12 @@ message GatewayListener {
   // Directory under the proxy's certificate directory holding tls.crt and
   // tls.key; empty serves plaintext.
   string tls_credential = 2;
+}
+
+// Tunnels from sidecars over mesh mTLS: CONNECT requests for the listed
+// destinations, checked against the gateway workload's policies.
+message EgressListener {
+  repeated ExternalDestination destinations = 1;
 }
 
 message InboundListener {
@@ -168,6 +211,8 @@ message AccessRule {
   repeated string paths = 4;
   // Every listed header must have a value matching one of its patterns.
   repeated HeaderCondition headers = 5;
+  // Lowercase destination hosts: exact, "*.suffix" or "*".
+  repeated string hosts = 6;
 }
 
 message HeaderCondition {

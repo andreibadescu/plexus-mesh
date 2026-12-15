@@ -10,7 +10,9 @@ use prost::Message;
 use std::collections::BTreeMap as Labels;
 
 use crate::crd::{self, AccessAction, HttpRule, LoadBalancer};
-use crate::model::{AppProtocol, Mesh, MtlsMode, Named, Service, ServicePort, parse_duration};
+use crate::model::{
+    AppProtocol, Mesh, MtlsMode, Named, OutboundPolicy, Service, ServicePort, parse_duration,
+};
 
 pub const OUTBOUND_CAPTURE_PORT: u32 = 15001;
 pub const INBOUND_CAPTURE_PORT: u32 = 15006;
@@ -25,6 +27,11 @@ pub fn route_table_name(port: u16) -> String {
 
 pub fn gateway_route_table_name(port: u16) -> String {
     format!("gateway|{port}")
+}
+
+/// Cluster of the pods of the egress gateway `namespace/name`.
+pub fn egress_cluster_name(namespace: &str, name: &str) -> String {
+    format!("egress|{namespace}/{name}")
 }
 
 /// Stable version string for a config: a hash of its encoding.
@@ -318,12 +325,14 @@ fn serves(hosts: &[String], host: &str) -> bool {
 }
 
 /// Listeners and route tables for a gateway proxy: one listener per port of the
-/// Gateways in its namespace that select it, in name order.
+/// Gateways in its namespace that select it, in name order, and the first
+/// `EGRESS` listener of each.
 fn gateway_config(
     mesh: &Mesh,
     namespace: &str,
     labels: &Labels<String, String>,
     clusters: &BTreeSet<String>,
+    registry: &[External<'_>],
 ) -> (Vec<pb::Listener>, Vec<pb::RouteTable>) {
     let mut listeners = Vec::new();
     let mut tables = Vec::new();
@@ -334,9 +343,10 @@ fn gateway_config(
         .filter(|g| g.namespace == namespace && g.spec.selector.matches(labels));
     for gw in selected {
         let gw_name = format!("{}/{}", gw.namespace, gw.name);
+        let mut egress_seen = false;
         for l in &gw.spec.listeners {
             let tls_credential = match (l.protocol, &l.tls) {
-                (crd::GatewayProtocol::Http, _) => String::new(),
+                (crd::GatewayProtocol::Http | crd::GatewayProtocol::Egress, _) => String::new(),
                 (crd::GatewayProtocol::Https, Some(t))
                     if plexus_api::valid_credential_name(&t.credential_name) =>
                 {
@@ -347,8 +357,37 @@ fn gateway_config(
                     continue;
                 }
             };
+            if l.protocol == crd::GatewayProtocol::Egress {
+                if egress_seen {
+                    tracing::warn!(gateway = %gw_name, listener = %l.name, "skipping listener: only the first EGRESS listener is used");
+                    continue;
+                }
+                egress_seen = true;
+            }
             if l.port == 0 || !ports.insert(l.port) {
                 tracing::warn!(gateway = %gw_name, listener = %l.name, port = l.port, "skipping listener: port already in use");
+                continue;
+            }
+            if l.protocol == crd::GatewayProtocol::Egress {
+                let destinations = registry
+                    .iter()
+                    .filter(|e| {
+                        e.gateway
+                            .as_ref()
+                            .is_some_and(|(ns, name)| *ns == gw.namespace && *name == gw.name)
+                            && admits(gw, &e.service.namespace)
+                            && serves(&l.hosts, &e.host)
+                    })
+                    .map(|e| e.destination(None))
+                    .collect();
+                listeners.push(pb::Listener {
+                    name: format!("{}/{}", gw.name, l.name),
+                    address: "0.0.0.0".into(),
+                    port: u32::from(l.port),
+                    kind: Some(pb::listener::Kind::Egress(pb::EgressListener {
+                        destinations,
+                    })),
+                });
                 continue;
             }
             let mut hosts = BTreeSet::new();
@@ -391,6 +430,141 @@ fn gateway_config(
         }
     }
     (listeners, tables)
+}
+
+/// Whether `host` is a lowercase DNS name: labels of letters, digits and `-`,
+/// not starting or ending with `-`, without a trailing dot.
+fn is_dns_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// One host and port of an ExternalService.
+#[derive(Debug)]
+struct External<'a> {
+    service: &'a Named<crd::ExternalServiceSpec>,
+    host: String,
+    port: u16,
+    protocol: crd::ExternalProtocol,
+    /// The egress gateway as namespace and name.
+    gateway: Option<(String, String)>,
+}
+
+impl External<'_> {
+    fn destination(&self, gateway_cluster: Option<String>) -> pb::ExternalDestination {
+        pb::ExternalDestination {
+            host: self.host.clone(),
+            port: u32::from(self.port),
+            protocol: match self.protocol {
+                crd::ExternalProtocol::Http => pb::ExternalProtocol::Http,
+                crd::ExternalProtocol::Tls => pb::ExternalProtocol::Tls,
+            }
+            .into(),
+            addresses: self.service.spec.addresses.clone(),
+            gateway_cluster: gateway_cluster.unwrap_or_default(),
+        }
+    }
+}
+
+/// Every external host and port, each from the first ExternalService in
+/// namespace and name order that lists it. Hosts that are not DNS names and
+/// services with an address that is not an IP address are skipped.
+fn external_registry(mesh: &Mesh) -> Vec<External<'_>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for es in &mesh.external_services {
+        let es_name = format!("{}/{}", es.namespace, es.name);
+        if let Some(a) = es
+            .spec
+            .addresses
+            .iter()
+            .find(|a| a.parse::<std::net::IpAddr>().is_err())
+        {
+            tracing::warn!(external_service = %es_name, address = %a, "skipping service: address is not an IP address");
+            continue;
+        }
+        let gateway = es
+            .spec
+            .egress_gateway
+            .as_ref()
+            .map(|g| match g.split_once('/') {
+                Some((ns, name)) => (ns.to_owned(), name.to_owned()),
+                None => (es.namespace.clone(), g.clone()),
+            });
+        for host in &es.spec.hosts {
+            let host = host.to_ascii_lowercase();
+            if !is_dns_name(&host) {
+                tracing::warn!(external_service = %es_name, %host, "skipping host: not a DNS name");
+                continue;
+            }
+            for p in &es.spec.ports {
+                if p.port == 0 || !seen.insert((host.clone(), p.port)) {
+                    tracing::warn!(external_service = %es_name, %host, port = p.port, "skipping port: invalid or already registered");
+                    continue;
+                }
+                out.push(External {
+                    service: es,
+                    host: host.clone(),
+                    port: p.port,
+                    protocol: p.protocol,
+                    gateway: gateway.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The cluster of an egress gateway: its ready gateway pods, at the port of
+/// its first `EGRESS` listener, with their SPIFFE IDs. Empty when the Gateway
+/// or the listener is missing, so traffic for it is closed, never sent directly.
+fn egress_cluster(mesh: &Mesh, namespace: &str, name: &str) -> pb::Cluster {
+    let gw = mesh
+        .gateways
+        .iter()
+        .find(|g| g.namespace == namespace && g.name == name);
+    let port = gw.and_then(|g| {
+        g.spec
+            .listeners
+            .iter()
+            .find(|l| l.protocol == crd::GatewayProtocol::Egress && l.port > 0)
+            .map(|l| l.port)
+    });
+    let mut endpoints = Vec::new();
+    if let (Some(gw), Some(port)) = (gw, port) {
+        for w in mesh.workloads.iter().filter(|w| {
+            w.gateway && w.ready && w.namespace == namespace && gw.spec.selector.matches(&w.labels)
+        }) {
+            let (Some(address), Some(sa)) = (w.address, &w.service_account) else {
+                continue;
+            };
+            endpoints.push(pb::Endpoint {
+                address: address.to_string(),
+                port: u32::from(port),
+                identities: vec![
+                    SpiffeId::new(&mesh.settings.trust_domain, namespace, sa).to_string(),
+                ],
+                labels: Vec::new(),
+            });
+        }
+    }
+    endpoints.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
+    pb::Cluster {
+        name: egress_cluster_name(namespace, name),
+        protocol: pb::Protocol::Tcp.into(),
+        lb_policy: pb::LbPolicy::RoundRobin.into(),
+        endpoints,
+        ..Default::default()
+    }
 }
 
 /// Whether `node` is a gateway: its local proxy entry says so, or its bound pod
@@ -564,6 +738,7 @@ pub fn access_policies_for(
                             values: values.clone(),
                         })
                         .collect(),
+                    hosts: r.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
                 })
                 .collect(),
         })
@@ -587,6 +762,18 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
         }
     }
     let names: BTreeSet<String> = clusters.keys().cloned().collect();
+
+    let registry = external_registry(mesh);
+    let mut external_destinations = Vec::new();
+    for e in &registry {
+        let gateway_cluster = e.gateway.as_ref().map(|(ns, name)| {
+            let c = egress_cluster(mesh, ns, name);
+            let cluster = c.name.clone();
+            clusters.entry(c.name.clone()).or_insert(c);
+            cluster
+        });
+        external_destinations.push(e.destination(gateway_cluster));
+    }
 
     let mut tables: BTreeMap<u16, Vec<pb::VirtualHost>> = BTreeMap::new();
     let mut outbound = Vec::new();
@@ -642,7 +829,7 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
             address: "0.0.0.0".into(),
             port: OUTBOUND_CAPTURE_PORT,
             kind: Some(pb::listener::Kind::OutboundCapture(
-                pb::OutboundCaptureListener {},
+                pb::OutboundCaptureListener::default(),
             )),
         });
         listeners.push(pb::Listener {
@@ -688,6 +875,18 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
                 })),
             });
         }
+        for c in &local.captures {
+            listeners.push(pb::Listener {
+                name: c.name.clone(),
+                address: c.address.clone(),
+                port: u32::from(c.port),
+                kind: Some(pb::listener::Kind::OutboundCapture(
+                    pb::OutboundCaptureListener {
+                        original_destination: c.original_destination.to_string(),
+                    },
+                )),
+            });
+        }
     }
 
     let mut route_tables: Vec<pb::RouteTable> = tables
@@ -698,7 +897,7 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
         })
         .collect();
     if gateway {
-        let (gw_listeners, gw_tables) = gateway_config(mesh, namespace, &labels, &names);
+        let (gw_listeners, gw_tables) = gateway_config(mesh, namespace, &labels, &names, &registry);
         listeners.extend(gw_listeners);
         route_tables.extend(gw_tables);
     }
@@ -716,6 +915,12 @@ pub fn proxy_config(mesh: &Mesh, node: &pb::Node) -> pb::ProxyConfig {
                 identities: ids.into_iter().collect(),
             })
             .collect(),
+        external_destinations,
+        outbound_policy: match mesh.settings.outbound_policy {
+            OutboundPolicy::AllowAny => pb::OutboundPolicy::AllowAny,
+            OutboundPolicy::RegistryOnly => pb::OutboundPolicy::RegistryOnly,
+        }
+        .into(),
         inbound: Some(pb::InboundPolicy {
             mtls_mode: match mtls_mode_for(mesh, namespace, &labels) {
                 MtlsMode::Strict => pb::MtlsMode::Strict,
@@ -1310,6 +1515,137 @@ routes:
         );
         assert!(table(&gw, "gateway|8081").virtual_hosts.is_empty());
         plexus_proxy::config::Config::try_from(gw).unwrap();
+    }
+
+    /// Scenario: Egress listeners and gateway clusters follow ExternalServices
+    #[test]
+    fn egress_listeners_and_gateway_clusters_follow_external_services() {
+        let mut m: Mesh = serde_yaml::from_str(
+            r#"
+settings: { capture: true }
+gateways:
+  - name: egress
+    namespace: plexus-egress
+    spec:
+      selector: { matchLabels: { app: egress } }
+      routeNamespaces: [shop]
+      listeners:
+        - { name: tunnels, port: 15443, protocol: EGRESS, hosts: ["*.example.com"] }
+        - { name: second, port: 15444, protocol: EGRESS }
+externalServices:
+  - name: api
+    namespace: shop
+    spec:
+      hosts: [API.example.com, other.example.org]
+      ports: [{ name: https, port: 443, protocol: TLS }, { name: http, port: 80, protocol: HTTP }]
+      egressGateway: plexus-egress/egress
+  - { name: bad, namespace: shop, spec: { hosts: ["bad host", "trailing.example.com."], ports: [{ port: 443, protocol: TLS }] } }
+  - { name: bad-address, namespace: shop, spec: { hosts: [x.example.com], addresses: [not-an-ip], ports: [{ port: 443, protocol: TLS }] } }
+  - { name: direct, namespace: shop, spec: { hosts: [direct.example.com], addresses: [203.0.113.7], ports: [{ port: 443, protocol: TLS }] } }
+  - { name: lost, namespace: shop, spec: { hosts: [lost.example.com], ports: [{ port: 443, protocol: TLS }], egressGateway: missing } }
+  - { name: z-dup, namespace: shop, spec: { hosts: [api.example.com], ports: [{ port: 443, protocol: HTTP }] } }
+  - { name: blocked, namespace: team, spec: { hosts: [blocked.example.com], ports: [{ port: 443, protocol: TLS }], egressGateway: plexus-egress/egress } }
+workloads:
+  - { namespace: plexus-egress, name: egress-1, serviceAccount: egress, labels: { app: egress }, address: 10.0.0.20, gateway: true }
+  - { namespace: plexus-egress, name: egress-2, serviceAccount: egress, labels: { app: egress }, address: 10.0.0.21, gateway: true, ready: false }
+  - { namespace: plexus-egress, name: sidecar-1, serviceAccount: sidecar, labels: { app: egress }, address: 10.0.0.22 }
+proxies:
+  - id: local
+    namespace: shop
+    captures: [{ name: capture, port: 15201, originalDestination: "127.0.0.1:9443" }]
+"#,
+        )
+        .unwrap();
+        m.normalize();
+        let summary = |d: &[pb::ExternalDestination]| -> Vec<String> {
+            d.iter()
+                .map(|d| {
+                    format!(
+                        "{}:{} {:?} {:?} {}",
+                        d.host,
+                        d.port,
+                        d.protocol(),
+                        d.addresses,
+                        d.gateway_cluster
+                    )
+                })
+                .collect()
+        };
+        let gw = proxy_config(&m, &node("egress-1.plexus-egress", "plexus-egress"));
+        assert_eq!(gw.listeners.len(), 1, "no capture, one EGRESS listener");
+        let l = &gw.listeners[0];
+        assert_eq!((l.name.as_str(), l.port), ("egress/tunnels", 15443));
+        let Some(pb::listener::Kind::Egress(egress)) = &l.kind else {
+            panic!("expected an egress listener: {l:?}");
+        };
+        assert_eq!(
+            summary(&egress.destinations),
+            ["api.example.com:443 Tls [] ", "api.example.com:80 Http [] "],
+            "admitted namespaces and served hosts only"
+        );
+
+        let sidecar = proxy_config(&m, &node("web-1.shop", "shop"));
+        let via = "egress|plexus-egress/egress";
+        assert_eq!(
+            summary(&sidecar.external_destinations),
+            [
+                format!("api.example.com:443 Tls [] {via}"),
+                format!("api.example.com:80 Http [] {via}"),
+                format!("other.example.org:443 Tls [] {via}"),
+                format!("other.example.org:80 Http [] {via}"),
+                "direct.example.com:443 Tls [\"203.0.113.7\"] ".into(),
+                "lost.example.com:443 Tls [] egress|shop/missing".into(),
+                format!("blocked.example.com:443 Tls [] {via}"),
+            ],
+            "bad hosts and addresses are skipped, the first service keeps a host and port"
+        );
+        let cluster = |name: &str| {
+            sidecar
+                .clusters
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("no cluster {name}"))
+        };
+        let eps: Vec<(String, u32, Vec<String>)> = cluster(via)
+            .endpoints
+            .iter()
+            .map(|e| (e.address.clone(), e.port, e.identities.clone()))
+            .collect();
+        assert_eq!(
+            eps,
+            [(
+                "10.0.0.20".to_owned(),
+                15443,
+                vec!["spiffe://cluster.local/ns/plexus-egress/sa/egress".to_owned()]
+            )],
+            "ready gateway pods at the first EGRESS listener's port"
+        );
+        assert!(cluster("egress|shop/missing").endpoints.is_empty());
+        assert_eq!(sidecar.outbound_policy(), pb::OutboundPolicy::AllowAny);
+        plexus_proxy::config::Config::try_from(sidecar).unwrap();
+        plexus_proxy::config::Config::try_from(gw).unwrap();
+
+        m.settings.outbound_policy = OutboundPolicy::RegistryOnly;
+        let local = proxy_config(&m, &node("local", "shop"));
+        assert_eq!(local.outbound_policy(), pb::OutboundPolicy::RegistryOnly);
+        let capture = local
+            .listeners
+            .iter()
+            .find(|l| l.name == "capture")
+            .expect("capture listener");
+        assert_eq!(
+            capture.kind,
+            Some(pb::listener::Kind::OutboundCapture(
+                pb::OutboundCaptureListener {
+                    original_destination: "127.0.0.1:9443".into()
+                }
+            ))
+        );
+        let cfg = plexus_proxy::config::Config::try_from(local).unwrap();
+        assert_eq!(
+            cfg.outbound_policy,
+            plexus_proxy::config::OutboundPolicy::RegistryOnly
+        );
     }
 
     #[test]

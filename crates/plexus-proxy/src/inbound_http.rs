@@ -457,9 +457,16 @@ pub(crate) fn check_request<B>(
         }
     }
 
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::egress::host_of)
+        .unwrap_or_default();
     let attrs = RequestAttrs {
         method: req.method().as_str(),
         path: &path,
+        host: &host,
         headers: req.headers(),
         principal: verified.as_ref().and_then(|v| {
             Some(crate::authz::RequestPrincipal {

@@ -24,7 +24,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 use crate::auth::{Authenticator, StaticTokens, TokenReviewer};
-use crate::model::{MeshSettings, MtlsMode};
+use crate::model::{MeshSettings, MtlsMode, OutboundPolicy};
 use crate::server::{CertificateService, ControlState, DiscoveryService};
 
 /// Lifetime of the control plane's own serving certificates.
@@ -97,6 +97,7 @@ pub struct KubeOptions {
     pub trust_domain: String,
     pub cluster_domain: String,
     pub mtls_mode: MtlsMode,
+    pub outbound_policy: OutboundPolicy,
     pub max_cert_ttl: Duration,
     pub proxy_image: String,
     pub image_pull_policy: String,
@@ -156,6 +157,7 @@ pub async fn run_kubernetes(
         mtls_mode: opts.mtls_mode,
         capture: true,
         root_namespace: opts.namespace.clone(),
+        outbound_policy: opts.outbound_policy,
     };
     let (tx, rx) = watch::channel(Arc::new(model::Mesh {
         settings: settings.clone(),

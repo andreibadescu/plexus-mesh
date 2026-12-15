@@ -1,7 +1,7 @@
 //! The proxy's validated config model, converted from PXDS protobuf.
 //! Conversion fails (and the proxy NACKs) when any reference does not resolve.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +25,52 @@ pub struct Config {
     pub outbound: HashMap<SocketAddr, OutboundTarget>,
     /// Meshed pod addresses and the SPIFFE IDs they may present.
     pub mesh_endpoints: HashMap<SocketAddr, Vec<String>>,
+    /// Hosts outside the mesh, by `host:port`.
+    pub external: Externals,
+    pub outbound_policy: OutboundPolicy,
+    /// IP endpoints of every cluster: captured connections to them pass through.
+    #[serde(skip)]
+    pub service_endpoints: HashSet<SocketAddr>,
     pub inbound: InboundCfg,
+}
+
+/// External destinations by `host:port`.
+pub type Externals = BTreeMap<String, ExternalTarget>;
+
+/// The key of an external destination.
+pub fn external_key(host: &str, port: u16) -> String {
+    format!("{host}:{port}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OutboundPolicy {
+    #[default]
+    AllowAny,
+    RegistryOnly,
+}
+
+/// How a captured connection names its host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalProtocol {
+    /// The Host of the first HTTP/1 request.
+    Http,
+    /// The server name of the TLS ClientHello.
+    Tls,
+}
+
+/// A host outside the mesh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalTarget {
+    /// Lowercase DNS name.
+    pub host: String,
+    pub port: u16,
+    pub protocol: ExternalProtocol,
+    /// Connect here instead of resolving `host`.
+    pub addresses: Vec<IpAddr>,
+    /// Tunnel through the egress gateway pods of this cluster.
+    pub gateway_cluster: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -44,7 +89,10 @@ pub enum ListenerKind {
     Tcp {
         cluster: String,
     },
-    OutboundCapture,
+    /// `original_dst` replaces the socket's original destination.
+    OutboundCapture {
+        original_dst: Option<SocketAddr>,
+    },
     Inbound {
         target_port: Option<u16>,
     },
@@ -52,6 +100,10 @@ pub enum ListenerKind {
     Gateway {
         route_table: String,
         tls: Option<String>,
+    },
+    /// Tunnels from sidecars to these destinations.
+    Egress {
+        destinations: Externals,
     },
 }
 
@@ -108,11 +160,19 @@ pub struct AccessRuleCfg {
     pub methods: Vec<String>,
     pub paths: Vec<String>,
     pub headers: Vec<HeaderConditionCfg>,
+    /// Lowercase destination host patterns.
+    pub hosts: Vec<String>,
 }
 
 impl AccessRuleCfg {
     /// Whether the rule needs HTTP request details to be evaluated.
     pub fn has_request_fields(&self) -> bool {
+        self.has_http_fields() || !self.hosts.is_empty()
+    }
+
+    /// Whether the rule names methods, paths, headers or request principals,
+    /// which only an HTTP request carries.
+    pub fn has_http_fields(&self) -> bool {
         !self.methods.is_empty()
             || !self.paths.is_empty()
             || !self.headers.is_empty()
@@ -320,7 +380,17 @@ impl TryFrom<pb::ProxyConfig> for Config {
                     cluster_ref(&l.name, &t.cluster)?;
                     ListenerKind::Tcp { cluster: t.cluster }
                 }
-                Some(pb::listener::Kind::OutboundCapture(_)) => ListenerKind::OutboundCapture,
+                Some(pb::listener::Kind::OutboundCapture(c)) => ListenerKind::OutboundCapture {
+                    original_dst: match c.original_destination.as_str() {
+                        "" => None,
+                        d => Some(d.parse().map_err(|_| {
+                            ConfigError(format!(
+                                "listener {}: invalid original destination {d:?}",
+                                l.name
+                            ))
+                        })?),
+                    },
+                },
                 Some(pb::listener::Kind::Inbound(i)) => ListenerKind::Inbound {
                     target_port: match i.target_port {
                         0 => None,
@@ -344,6 +414,12 @@ impl TryFrom<pb::ProxyConfig> for Config {
                         tls,
                     }
                 }
+                Some(pb::listener::Kind::Egress(e)) => ListenerKind::Egress {
+                    destinations: convert_externals(
+                        &format!("listener {}", l.name),
+                        e.destinations,
+                    )?,
+                },
                 None => return err(format!("listener {}: missing kind", l.name)),
             };
             if !names.insert(l.name.clone()) || !addrs.insert(addr) {
@@ -373,6 +449,22 @@ impl TryFrom<pb::ProxyConfig> for Config {
             };
             outbound.insert(addr, target);
         }
+
+        let external = convert_externals("external destinations", pc.external_destinations)?;
+        for t in external.values() {
+            if let Some(c) = &t.gateway_cluster {
+                cluster_ref(&format!("external {}:{}", t.host, t.port), c)?;
+            }
+        }
+        let outbound_policy =
+            match pb::OutboundPolicy::try_from(pc.outbound_policy).unwrap_or_default() {
+                pb::OutboundPolicy::RegistryOnly => OutboundPolicy::RegistryOnly,
+                _ => OutboundPolicy::AllowAny,
+            };
+        let service_endpoints = clusters
+            .values()
+            .flat_map(|c| c.endpoints.iter().map(|e| e.addr))
+            .collect();
 
         let mut mesh_endpoints = HashMap::new();
         for e in pc.mesh_endpoints {
@@ -429,9 +521,54 @@ impl TryFrom<pb::ProxyConfig> for Config {
             clusters,
             outbound,
             mesh_endpoints,
+            external,
+            outbound_policy,
+            service_endpoints,
             inbound,
         })
     }
+}
+
+/// External destinations by `host:port`; `owner` names them in errors.
+fn convert_externals(
+    owner: &str,
+    destinations: Vec<pb::ExternalDestination>,
+) -> Result<Externals, ConfigError> {
+    let mut out = Externals::new();
+    for d in destinations {
+        let protocol = match d.protocol() {
+            pb::ExternalProtocol::Http => ExternalProtocol::Http,
+            pb::ExternalProtocol::Tls => ExternalProtocol::Tls,
+            pb::ExternalProtocol::Unspecified => {
+                return err(format!("{owner}: {}: no protocol", d.host));
+            }
+        };
+        let host = d.host.to_ascii_lowercase();
+        if host.is_empty() || host.contains(|c: char| c == ':' || c.is_whitespace()) {
+            return err(format!("{owner}: invalid host {:?}", d.host));
+        }
+        let port = port(&format!("{owner}: {host}"), d.port)?;
+        let addresses = d
+            .addresses
+            .iter()
+            .map(|a| {
+                a.parse()
+                    .map_err(|_| ConfigError(format!("{owner}: {host}: invalid address {a:?}")))
+            })
+            .collect::<Result<_, _>>()?;
+        let key = external_key(&host, port);
+        let target = ExternalTarget {
+            host,
+            port,
+            protocol,
+            addresses,
+            gateway_cluster: Some(d.gateway_cluster).filter(|c| !c.is_empty()),
+        };
+        if out.insert(key.clone(), target).is_some() {
+            return err(format!("{owner}: duplicate destination {key}"));
+        }
+    }
+    Ok(out)
 }
 
 /// `issuers` are the workload's trusted JWT issuers, which `requestPrincipals`
@@ -490,6 +627,7 @@ fn convert_access_policy(
                         })
                     })
                     .collect::<Result<_, ConfigError>>()?,
+                hosts: r.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
             })
         })
         .collect::<Result<_, ConfigError>>()?;
@@ -705,7 +843,7 @@ mod tests {
             address: "127.0.0.1".into(),
             port: 15001,
             kind: Some(pb::listener::Kind::OutboundCapture(
-                pb::OutboundCaptureListener {},
+                pb::OutboundCaptureListener::default(),
             )),
         };
         let pc = pb::ProxyConfig {
@@ -713,5 +851,67 @@ mod tests {
             ..Default::default()
         };
         assert!(Config::try_from(pc).is_err());
+    }
+
+    #[test]
+    fn external_destinations_are_validated() {
+        let dest = |host: &str, address: &str, cluster: &str| pb::ExternalDestination {
+            host: host.into(),
+            port: 443,
+            protocol: pb::ExternalProtocol::Tls.into(),
+            addresses: vec![address.into()],
+            gateway_cluster: cluster.into(),
+        };
+        let pc = |d: Vec<pb::ExternalDestination>| pb::ProxyConfig {
+            clusters: vec![cluster("egress|gw")],
+            external_destinations: d,
+            outbound_policy: pb::OutboundPolicy::RegistryOnly.into(),
+            ..Default::default()
+        };
+        let cfg = Config::try_from(pc(vec![dest(
+            "API.example.com",
+            "203.0.113.7",
+            "egress|gw",
+        )]))
+        .unwrap();
+        let t = &cfg.external["api.example.com:443"];
+        assert_eq!(t.gateway_cluster.as_deref(), Some("egress|gw"));
+        assert_eq!(t.addresses, ["203.0.113.7".parse::<IpAddr>().unwrap()]);
+        assert_eq!(cfg.outbound_policy, OutboundPolicy::RegistryOnly);
+        assert!(
+            cfg.service_endpoints
+                .contains(&"127.0.0.1:8080".parse().unwrap())
+        );
+        for (bad, why) in [
+            (
+                vec![dest("a.example.com", "not-an-ip", "")],
+                "invalid address",
+            ),
+            (
+                vec![dest("a.example.com", "203.0.113.7", "missing")],
+                "unknown cluster",
+            ),
+            (
+                vec![dest("a.example.com:1", "203.0.113.7", "")],
+                "invalid host",
+            ),
+            (
+                vec![
+                    dest("a.example.com", "203.0.113.7", ""),
+                    dest("A.example.com", "203.0.113.8", ""),
+                ],
+                "duplicate destination",
+            ),
+            (
+                vec![pb::ExternalDestination {
+                    protocol: 0,
+                    ..dest("a.example.com", "203.0.113.7", "")
+                }],
+                "no protocol",
+            ),
+        ] {
+            let e = Config::try_from(pc(bad)).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
     }
 }

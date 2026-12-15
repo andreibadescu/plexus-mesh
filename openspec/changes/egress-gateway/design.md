@@ -91,7 +91,10 @@ headers must arrive within the gateway idle timeout. It answers:
 
 Each outcome counts in `plexus_external_connections_total` with result `ok`,
 `unknown`, `denied` or `failed`. The listener's connection cap applies; a
-tunnel is a request in progress, so the idle timeout does not close it.
+tunnel is a request in progress, so the idle timeout does not close it. After
+every applied config, open tunnels are checked again, and a tunnel whose
+destination is no longer listed or whose peer is no longer admitted is closed,
+as inbound connections are.
 
 ## Host conditions
 

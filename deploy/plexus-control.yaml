@@ -26,7 +26,14 @@ rules:
     resources: [endpointslices]
     verbs: [get, list, watch]
   - apiGroups: [mesh.plexus.dev]
-    resources: [trafficroutes, destinationpolicies, accesspolicies, mtlspolicies, jwtpolicies, gateways]
+    resources:
+      - trafficroutes
+      - destinationpolicies
+      - accesspolicies
+      - mtlspolicies
+      - jwtpolicies
+      - gateways
+      - externalservices
     verbs: [get, list, watch]
   - apiGroups: [authentication.k8s.io]
     resources: [tokenreviews]
@@ -130,6 +137,9 @@ spec:
               value: plexus-proxy:dev
             - name: PLEXUS_MTLS_MODE
               value: permissive
+            # registry-only closes captured connections to unregistered destinations.
+            - name: PLEXUS_OUTBOUND_POLICY
+              value: allow-any
           ports:
             - containerPort: 15010
             - containerPort: 15014

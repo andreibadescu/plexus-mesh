@@ -46,7 +46,8 @@ SHALL refuse every other request without connecting.
   GET, and a client without a mesh certificate connects
 - **THEN** the first connection is closed and counted as denied, the CONNECT
   gets 404, the GET gets 405, the client without a certificate fails the
-  handshake, and the external server sees none of them
+  handshake, the external server sees none of them, and an open tunnel is
+  closed once a new policy no longer admits it
 
 ### Requirement: Gateway request timeout
 

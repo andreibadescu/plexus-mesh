@@ -20,6 +20,7 @@ clap.workspace = true
 fastrand.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+httparse.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 prometheus-client.workspace = true

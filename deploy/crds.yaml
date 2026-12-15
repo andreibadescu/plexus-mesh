@@ -294,6 +294,14 @@ spec:
                         Header name to allowed values (same wildcards; `*` only asks for presence).
                         Every listed header must match. Checked per request.
                       type: object
+                    hosts:
+                      description: |-
+                        Destination host names: exact, `*.suffix` or `*`. Checked per request
+                        against the Host without its port, and at egress gateway listeners
+                        against the host of each tunnel.
+                      items:
+                        type: string
+                      type: array
                     methods:
                       description: HTTP methods; empty matches every method. Checked per request.
                       items:
@@ -471,7 +479,9 @@ spec:
                 items:
                   properties:
                     hosts:
-                      description: 'Host names served: exact, `*.suffix` or `*`. Empty serves every host.'
+                      description: |-
+                        Host names served: exact, `*.suffix` or `*`. Empty serves every host. On
+                        an `EGRESS` listener, the ExternalService hosts it connects to.
                       items:
                         type: string
                       type: array
@@ -480,7 +490,8 @@ spec:
                     port:
                       description: |-
                         Port on the gateway pod. One listener per port: a later Gateway's listener
-                        on a port already in use is skipped.
+                        on a port already in use is skipped. Only the first `EGRESS` listener of a
+                        Gateway is used.
                       format: uint16
                       maximum: 65535.0
                       minimum: 1.0
@@ -490,6 +501,7 @@ spec:
                       enum:
                       - HTTP
                       - HTTPS
+                      - EGRESS
                       type: string
                     tls:
                       description: Required for HTTPS.
@@ -531,6 +543,81 @@ spec:
         required:
         - spec
         title: Gateway
+        type: object
+    served: true
+    storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: externalservices.mesh.plexus.dev
+spec:
+  group: mesh.plexus.dev
+  names:
+    kind: ExternalService
+    plural: externalservices
+    shortNames:
+    - es
+    singular: externalservice
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for ExternalServiceSpec via `CustomResource`
+        properties:
+          spec:
+            description: |-
+              Hosts outside the mesh that workloads call by name, directly or through an
+              egress gateway.
+            properties:
+              addresses:
+                description: IP addresses to connect to instead of resolving the host names.
+                items:
+                  type: string
+                type: array
+              egressGateway:
+                description: |-
+                  Gateway whose `EGRESS` listener carries this traffic: `name` (in this
+                  namespace) or `namespace/name`. Without it, sidecars connect directly.
+                nullable: true
+                type: string
+              hosts:
+                description: |-
+                  DNS names, as clients use them. Each host and port belongs to the first
+                  ExternalService in namespace and name order that lists it.
+                items:
+                  type: string
+                type: array
+              ports:
+                items:
+                  properties:
+                    name:
+                      default: ''
+                      type: string
+                    port:
+                      format: uint16
+                      maximum: 65535.0
+                      minimum: 1.0
+                      type: integer
+                    protocol:
+                      description: How a sidecar learns the host of a captured connection.
+                      enum:
+                      - HTTP
+                      - TLS
+                      type: string
+                  required:
+                  - port
+                  - protocol
+                  type: object
+                type: array
+            required:
+            - hosts
+            - ports
+            type: object
+        required:
+        - spec
+        title: ExternalService
         type: object
     served: true
     storage: true

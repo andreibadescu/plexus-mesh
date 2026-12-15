@@ -1733,6 +1733,7 @@ dependencies = [
  "fastrand",
  "http",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "plexus-api",

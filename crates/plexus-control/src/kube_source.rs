@@ -14,7 +14,9 @@ use kube::{Api, Client, Resource, ResourceExt};
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, watch};
 
-use crate::crd::{AccessPolicy, DestinationPolicy, Gateway, JwtPolicy, MtlsPolicy, TrafficRoute};
+use crate::crd::{
+    AccessPolicy, DestinationPolicy, ExternalService, Gateway, JwtPolicy, MtlsPolicy, TrafficRoute,
+};
 use crate::model::{
     AppProtocol, Endpoint, Mesh, MeshSettings, Named, Service, ServicePort, Workload,
 };
@@ -66,6 +68,16 @@ pub fn is_gateway(pod: &Pod) -> bool {
         && has_sidecar(pod)
 }
 
+/// A pod whose Ready condition is true and that is not being deleted.
+pub fn is_ready(pod: &Pod) -> bool {
+    pod.metadata.deletion_timestamp.is_none()
+        && pod
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
+}
+
 /// A snapshot of the watched Kubernetes objects.
 #[derive(Debug, Default)]
 pub struct Objects {
@@ -78,6 +90,7 @@ pub struct Objects {
     pub mtls_policies: Vec<Arc<MtlsPolicy>>,
     pub jwt_policies: Vec<Arc<JwtPolicy>>,
     pub gateways: Vec<Arc<Gateway>>,
+    pub external_services: Vec<Arc<ExternalService>>,
 }
 
 fn named<K: Resource, S>(objects: &[Arc<K>], spec: impl Fn(&K) -> S) -> Vec<Named<S>> {
@@ -196,6 +209,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
         mtls_policies: named(&o.mtls_policies, |p| p.spec.clone()),
         jwt_policies: named(&o.jwt_policies, |p| p.spec.clone()),
         gateways: named(&o.gateways, |g| g.spec.clone()),
+        external_services: named(&o.external_services, |e| e.spec.clone()),
         workloads: pods
             .iter()
             .filter(|p| has_sidecar(p))
@@ -214,6 +228,7 @@ pub fn build_mesh(settings: &MeshSettings, o: &Objects) -> Mesh {
                     .and_then(|s| s.pod_ip.as_deref())
                     .and_then(|ip| ip.parse().ok()),
                 gateway: is_gateway(p),
+                ready: is_ready(p),
             })
             .collect(),
     };
@@ -231,6 +246,7 @@ struct Stores {
     mtls_policies: Store<MtlsPolicy>,
     jwt_policies: Store<JwtPolicy>,
     gateways: Store<Gateway>,
+    external_services: Store<ExternalService>,
 }
 
 impl Stores {
@@ -245,6 +261,7 @@ impl Stores {
             mtls_policies: self.mtls_policies.state(),
             jwt_policies: self.jwt_policies.state(),
             gateways: self.gateways.state(),
+            external_services: self.external_services.state(),
         }
     }
 }
@@ -277,7 +294,9 @@ pub async fn run(
     let (jwt_policies, w) = reflector::store();
     watch_into(Api::<JwtPolicy>::all(client.clone()), w, notify.clone());
     let (gateways, w) = reflector::store();
-    watch_into(Api::<Gateway>::all(client), w, notify.clone());
+    watch_into(Api::<Gateway>::all(client.clone()), w, notify.clone());
+    let (external_services, w) = reflector::store();
+    watch_into(Api::<ExternalService>::all(client), w, notify.clone());
     let stores = Stores {
         services,
         slices,
@@ -288,6 +307,7 @@ pub async fn run(
         mtls_policies,
         jwt_policies,
         gateways,
+        external_services,
     };
     stores.services.wait_until_ready().await?;
     stores.slices.wait_until_ready().await?;
@@ -298,6 +318,7 @@ pub async fn run(
     stores.mtls_policies.wait_until_ready().await?;
     stores.jwt_policies.wait_until_ready().await?;
     stores.gateways.wait_until_ready().await?;
+    stores.external_services.wait_until_ready().await?;
     tracing::info!("kubernetes caches synced");
     loop {
         let mesh = build_mesh(&settings, &stores.snapshot());
@@ -451,6 +472,79 @@ mod tests {
             "gateway pods are not mesh endpoints"
         );
         assert_eq!(svc.ports[1].protocol, AppProtocol::Tcp, "https is TCP");
+    }
+
+    /// Scenario: ExternalService objects and pod readiness build the model
+    #[test]
+    fn external_services_and_pod_readiness_build_the_model() {
+        let pod = |name: &str, conditions: serde_json::Value, deleting: bool| {
+            let mut metadata = serde_json::json!({
+                "name": name, "namespace": "plexus-egress", "labels": { "app": "egress" },
+                "annotations": { "plexus.dev/inject": "gateway" }
+            });
+            if deleting {
+                metadata["deletionTimestamp"] = "2026-12-15T00:00:00Z".into();
+            }
+            obj(serde_json::json!({
+                "metadata": metadata,
+                "spec": { "serviceAccountName": "egress", "containers": [{ "name": PROXY_CONTAINER }] },
+                "status": { "podIP": "10.244.0.30", "conditions": conditions }
+            }))
+        };
+        let ready = serde_json::json!([{ "type": "Ready", "status": "True" }]);
+        let objects = Objects {
+            pods: vec![
+                pod("egress-1", ready.clone(), false),
+                pod(
+                    "egress-2",
+                    serde_json::json!([{ "type": "Ready", "status": "False" }]),
+                    false,
+                ),
+                pod("egress-3", ready, true),
+                pod("egress-4", serde_json::json!([]), false),
+            ],
+            external_services: vec![obj(serde_json::json!({
+                "apiVersion": "mesh.plexus.dev/v1alpha1", "kind": "ExternalService",
+                "metadata": { "name": "api", "namespace": "shop" },
+                "spec": {
+                    "hosts": ["api.example.com"],
+                    "ports": [{ "name": "https", "port": 443, "protocol": "TLS" }, { "port": 80, "protocol": "HTTP" }],
+                    "addresses": ["203.0.113.7"],
+                    "egressGateway": "plexus-egress/egress"
+                }
+            }))],
+            ..Default::default()
+        };
+        let mesh = build_mesh(&MeshSettings::default(), &objects);
+        let es = &mesh.external_services[0];
+        assert_eq!((es.namespace.as_str(), es.name.as_str()), ("shop", "api"));
+        assert_eq!(es.spec.hosts, ["api.example.com"]);
+        assert_eq!(es.spec.ports[0].port, 443);
+        assert_eq!(es.spec.ports[0].protocol, crate::crd::ExternalProtocol::Tls);
+        assert_eq!(
+            es.spec.ports[1].protocol,
+            crate::crd::ExternalProtocol::Http
+        );
+        assert_eq!(es.spec.addresses, ["203.0.113.7"]);
+        assert_eq!(
+            es.spec.egress_gateway.as_deref(),
+            Some("plexus-egress/egress")
+        );
+        let ready: Vec<(&str, bool)> = mesh
+            .workloads
+            .iter()
+            .map(|w| (w.name.as_str(), w.ready))
+            .collect();
+        assert_eq!(
+            ready,
+            [
+                ("egress-1", true),
+                ("egress-2", false),
+                ("egress-3", false),
+                ("egress-4", false)
+            ],
+            "ready and not being deleted"
+        );
     }
 
     /// Scenario: JwtPolicy objects and pod addresses build the model
