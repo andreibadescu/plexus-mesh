@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{CONNECTION, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE};
@@ -18,6 +18,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
 use crate::ProxyState;
 use crate::cluster::{ActiveGuard, Body, BoxError, ClusterState, RequestGuard, UpstreamError};
@@ -79,20 +80,85 @@ fn prepare_edge_request<B>(req: &mut Request<B>, path: &str, edge: Edge) -> Resu
     Ok(())
 }
 
-/// Serve HTTP/1.1 or h2c on one downstream connection.
+/// Counts one request in progress on a connection, from its complete headers
+/// until its response body has been sent or dropped.
+struct InProgress(Arc<watch::Sender<usize>>);
+
+impl InProgress {
+    fn start(count: &Arc<watch::Sender<usize>>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for InProgress {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Resolves once no request has been in progress for `timeout`. Watching the
+/// count, a request that starts and ends between two polls still restarts the
+/// timer.
+async fn idle_for(mut in_progress: watch::Receiver<usize>, timeout: Duration) {
+    loop {
+        let idle = *in_progress.borrow_and_update() == 0;
+        let changed = if idle {
+            tokio::select! {
+                () = tokio::time::sleep(timeout) => return,
+                r = in_progress.changed() => r,
+            }
+        } else {
+            in_progress.changed().await
+        };
+        if changed.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Serve HTTP/1.1 or h2c on one downstream connection. A gateway connection
+/// is closed after the gateway idle timeout without a request in progress,
+/// which also bounds the time to send the first request headers.
 pub async fn serve<IO>(state: Arc<ProxyState>, ctx: Arc<HttpCtx>, io: IO)
 where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let idle_timeout = ctx.edge.map(|_| state.gateway_limits.idle_timeout);
+    let listener = ctx.listener.clone();
+    let (count, in_progress) = watch::channel(0_usize);
+    let count = idle_timeout.map(|_| Arc::new(count));
     let service = service_fn(move |req: Request<Incoming>| {
         let state = state.clone();
         let ctx = ctx.clone();
-        async move { Ok::<_, Infallible>(handle(&state, &ctx, req).await) }
+        let started = count.as_ref().map(InProgress::start);
+        async move {
+            let resp = handle(&state, &ctx, req).await;
+            Ok::<_, Infallible>(match started {
+                Some(guard) => resp.map(|inner| {
+                    Guarded {
+                        inner,
+                        _guards: guard,
+                    }
+                    .boxed_unsync()
+                }),
+                None => resp,
+            })
+        }
     });
-    if let Err(e) = auto::Builder::new(TokioExecutor::new())
-        .serve_connection(TokioIo::new(io), service)
-        .await
-    {
+    let builder = auto::Builder::new(TokioExecutor::new());
+    let serving = builder.serve_connection(TokioIo::new(io), service);
+    let result = match idle_timeout {
+        None => serving.await,
+        Some(timeout) => tokio::select! {
+            r = serving => r,
+            () = idle_for(in_progress, timeout) => {
+                tracing::debug!(%listener, "idle gateway connection closed");
+                return;
+            }
+        },
+    };
+    if let Err(e) = result {
         tracing::debug!(error = %e, "downstream connection ended with error");
     }
 }
@@ -456,14 +522,14 @@ async fn attempt_loop(
     local_reply(StatusCode::BAD_GATEWAY, "no attempt made")
 }
 
-/// Response body that releases the request's circuit-breaker and
-/// least-request slots only when the client is done with it.
-struct Guarded {
+/// Response body that holds guards, such as the request's circuit-breaker and
+/// least-request slots, until the client is done with it.
+struct Guarded<G> {
     inner: Body,
-    _guards: (Option<RequestGuard>, ActiveGuard),
+    _guards: G,
 }
 
-impl hyper::body::Body for Guarded {
+impl<G: Unpin> hyper::body::Body for Guarded<G> {
     type Data = Bytes;
     type Error = BoxError;
 

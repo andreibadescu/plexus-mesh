@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 use crate::cluster::ClusterManager;
 use crate::config::{Config, ListenerCfg, ListenerKind};
 pub use crate::control::TokenSource;
+pub use crate::gateway::GatewayLimits;
 use crate::gateway::TlsCredential;
 use crate::metrics::Metrics;
 
@@ -56,13 +57,18 @@ pub struct ProxyState {
     cert_dir: PathBuf,
     /// Gateway TLS credentials of the applied config, by name.
     credentials: std::sync::Mutex<HashMap<String, Arc<TlsCredential>>>,
+    pub(crate) gateway_limits: GatewayLimits,
     /// Bumped after every applied config, so open connections can re-check policy.
     config_changes: tokio::sync::watch::Sender<u64>,
     ready: AtomicBool,
 }
 
 impl ProxyState {
-    pub fn new(certs: Arc<CertStore>, cert_dir: PathBuf) -> Result<Arc<Self>> {
+    pub fn new(
+        certs: Arc<CertStore>,
+        cert_dir: PathBuf,
+        gateway_limits: GatewayLimits,
+    ) -> Result<Arc<Self>> {
         let metrics = Arc::new(Metrics::default());
         Ok(Arc::new(Self {
             config: ArcSwap::from_pointee(Config::default()),
@@ -75,6 +81,7 @@ impl ProxyState {
             client_tls: std::sync::Mutex::new(HashMap::new()),
             cert_dir,
             credentials: std::sync::Mutex::new(HashMap::new()),
+            gateway_limits,
             config_changes: tokio::sync::watch::channel(0).0,
             ready: AtomicBool::new(false),
         }))
@@ -217,13 +224,14 @@ pub struct ProxyOptions {
     pub app_probes: admin::AppProbes,
     /// Gateway TLS credentials are read from `<cert_dir>/<name>/tls.{crt,key}`.
     pub cert_dir: PathBuf,
+    pub gateway_limits: GatewayLimits,
 }
 
 /// Run a proxy until `shutdown` resolves.
 pub async fn run(opts: ProxyOptions, shutdown: impl Future<Output = ()>) -> Result<()> {
     let certs = CertStore::new(&opts.trust_domain);
     certs.set_trust_bundle(&opts.ca_root_pem)?;
-    let state = ProxyState::new(certs, opts.cert_dir.clone())?;
+    let state = ProxyState::new(certs, opts.cert_dir.clone(), opts.gateway_limits)?;
 
     let mut tasks = vec![tokio::spawn(admin::serve(
         state.clone(),

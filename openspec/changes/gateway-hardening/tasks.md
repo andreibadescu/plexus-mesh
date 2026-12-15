@@ -11,15 +11,15 @@
 
 ## 2. Gateway connections
 
-- [ ] 2.1 Gateway settings `PLEXUS_GATEWAY_IDLE_SECONDS` and
+- [x] 2.1 Gateway settings `PLEXUS_GATEWAY_IDLE_SECONDS` and
   `PLEXUS_GATEWAY_MAX_CONNECTIONS` in `ProxyOptions` and the CLI
-- [ ] 2.2 Idle timeout per gateway connection from requests in progress
-- [ ] 2.3 Connection cap per gateway listener and
+- [x] 2.2 Idle timeout per gateway connection from requests in progress
+- [x] 2.3 Connection cap per gateway listener and
   `plexus_connections_overflow_total`
 
 ## 3. Verification and delivery
 
-- [ ] 3.1 Integration tests for every local scenario
+- [x] 3.1 Integration tests for every local scenario
 - [ ] 3.2 Kind check for the gateway limits
 - [ ] 3.3 README gateway section, security notes and settings; record evidence
   for every scenario below

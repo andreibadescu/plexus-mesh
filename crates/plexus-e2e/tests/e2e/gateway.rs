@@ -13,6 +13,7 @@ use hyper_util::rt::TokioIo;
 use plexus_echo::jwt::Signer;
 use plexus_echo::{Behaviour, Echo, Reply};
 use plexus_identity::Ca;
+use plexus_proxy::GatewayLimits;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -87,14 +88,20 @@ gateways:
 }
 
 async fn start(yaml: &str) -> (Mesh, Proxy, Proxy) {
+    start_with(yaml, GatewayLimits::default()).await
+}
+
+async fn start_with(yaml: &str, limits: GatewayLimits) -> (Mesh, Proxy, Proxy) {
     let mesh = Mesh::start(yaml).await;
     let api = mesh.proxy("api", "api-token").await;
-    let gateway = Proxy::spawn(mesh.proxy_options(
+    let mut opts = mesh.proxy_options(
         "ingress",
         "edge",
         "ingress-token",
         Duration::from_secs(3600),
-    ));
+    );
+    opts.gateway_limits = limits;
+    let gateway = Proxy::spawn(opts);
     gateway.wait_ready().await;
     (mesh, api, gateway)
 }
@@ -155,6 +162,27 @@ async fn raw_status(port: u16, request: &str) -> u16 {
         .nth(1)
         .and_then(|c| c.parse().ok())
         .unwrap_or(0)
+}
+
+/// Read from `s` until the gateway closes it. Returns what was read and how
+/// long that took, or `None` if it stayed open for `limit`.
+async fn read_until_closed(s: &mut TcpStream, limit: Duration) -> Option<(String, Duration)> {
+    let started = tokio::time::Instant::now();
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let read = async {
+        loop {
+            match s.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    };
+    tokio::time::timeout(limit, read).await.ok()?;
+    Some((
+        String::from_utf8_lossy(&buf).into_owned(),
+        started.elapsed(),
+    ))
 }
 
 fn https_listener(port: u16, credential: &str) -> String {
@@ -464,4 +492,124 @@ async fn gateway_refuses_requests_that_are_not_for_a_path() {
         raw_status(s.http, &format!("GET /public HTTP/1.1\r\n{host}")).await,
         200
     );
+}
+
+/// Scenario: Idle gateway connections are closed
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_gateway_connections_are_closed() {
+    let s = Setup::new().await;
+    let limits = GatewayLimits {
+        idle_timeout: Duration::from_secs(1),
+        ..GatewayLimits::default()
+    };
+    let (_mesh, _api, _gateway) = start_with(&s.yaml("", ""), limits).await;
+    let limit = Duration::from_secs(3);
+    let early = Duration::from_millis(900);
+
+    let mut silent = TcpStream::connect(local(s.http)).await.unwrap();
+    let (got, after) = read_until_closed(&mut silent, limit)
+        .await
+        .expect("a connection that sends nothing stays open");
+    assert!(got.is_empty() && after >= early, "{got:?} after {after:?}");
+    eprintln!("silent connection closed after {after:?}");
+
+    let mut partial = TcpStream::connect(local(s.http)).await.unwrap();
+    partial
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\nx-slow: ").as_bytes())
+        .await
+        .unwrap();
+    let (got, after) = read_until_closed(&mut partial, limit)
+        .await
+        .expect("a connection with partial headers stays open");
+    assert!(got.is_empty() && after >= early, "{got:?} after {after:?}");
+    eprintln!("partial headers closed after {after:?}");
+
+    let mut keep_alive = TcpStream::connect(local(s.http)).await.unwrap();
+    keep_alive
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let (got, after) = read_until_closed(&mut keep_alive, limit)
+        .await
+        .expect("an idle keep-alive connection stays open");
+    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    assert!(after >= early, "closed after {after:?}");
+    eprintln!("keep-alive connection closed after {after:?}");
+
+    let tcp = TcpStream::connect(local(s.http)).await.unwrap();
+    let (mut h2, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    let conn = tokio::spawn(conn);
+    let req = http::Request::get(format!("http://{HOST}/"))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = h2.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.into_body().collect().await.unwrap();
+    let started = tokio::time::Instant::now();
+    assert!(
+        tokio::time::timeout(limit, conn).await.is_ok(),
+        "an idle HTTP/2 connection stays open"
+    );
+    eprintln!("HTTP/2 connection closed after {:?}", started.elapsed());
+
+    let slow = plexus_echo::get(local(s.http), HOST, "/", &[("x-echo-delay-ms", "2000")])
+        .await
+        .unwrap();
+    assert_eq!(slow.status, 200, "a request in progress is not cut");
+}
+
+/// Scenario: Gateway listeners cap open connections
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_listeners_cap_open_connections() {
+    let s = Setup::new().await;
+    let limits = GatewayLimits {
+        max_connections: 2,
+        ..GatewayLimits::default()
+    };
+    let (_mesh, _api, gateway) = start_with(&s.yaml("", ""), limits).await;
+    let mut first = KeepAlive::connect(local(s.http)).await.unwrap();
+    let mut second = KeepAlive::connect(local(s.http)).await.unwrap();
+    assert_eq!(first.get(HOST, "/").await.unwrap().status, 200);
+    assert_eq!(second.get(HOST, "/").await.unwrap().status, 200);
+
+    let mut third = TcpStream::connect(local(s.http)).await.unwrap();
+    let _ = third
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await;
+    let (got, after) = read_until_closed(&mut third, Duration::from_secs(2))
+        .await
+        .expect("the third connection stays open");
+    assert!(got.is_empty(), "no reply: {got}");
+    eprintln!("third connection closed after {after:?}");
+    let m = gateway.metrics().await;
+    assert_eq!(
+        metric(
+            &m,
+            &[
+                "plexus_connections_overflow_total",
+                "listener=\"public/http\""
+            ]
+        ),
+        Some(1.0),
+        "{m}"
+    );
+    assert_eq!(
+        second.get(HOST, "/").await.unwrap().status,
+        200,
+        "open ones keep working"
+    );
+
+    drop(first);
+    let reopened = eventually(Duration::from_secs(3), || async {
+        plexus_echo::get(local(s.http), HOST, "/", &[])
+            .await
+            .is_ok_and(|r| r.status == 200)
+    })
+    .await;
+    assert!(reopened, "a new connection works once one closes");
 }

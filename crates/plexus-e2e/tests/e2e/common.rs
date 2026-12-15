@@ -250,6 +250,7 @@ impl Mesh {
             drain: Duration::ZERO,
             app_probes: Default::default(),
             cert_dir: self.dir.join("certs"),
+            gateway_limits: Default::default(),
         }
     }
 

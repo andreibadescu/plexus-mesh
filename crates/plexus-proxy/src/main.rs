@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use plexus_api::v1::Node;
 use plexus_proxy::iptables::{self, CaptureOpts};
-use plexus_proxy::{ProxyOptions, TokenSource};
+use plexus_proxy::{GatewayLimits, ProxyOptions, TokenSource};
 
 /// plexus-mesh sidecar proxy.
 #[derive(Parser)]
@@ -69,6 +69,14 @@ struct RunArgs {
     /// Gateway TLS credentials: `<dir>/<name>/tls.crt` and `tls.key`.
     #[arg(long, env = "PLEXUS_CERT_DIR", default_value = "/etc/plexus/certs")]
     cert_dir: PathBuf,
+    /// Seconds a gateway connection may go without a request in progress.
+    #[arg(long, env = "PLEXUS_GATEWAY_IDLE_SECONDS", default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(1..))]
+    gateway_idle_seconds: u64,
+    /// Connections each gateway listener holds at once.
+    #[arg(long, env = "PLEXUS_GATEWAY_MAX_CONNECTIONS", default_value_t = 10_000,
+        value_parser = clap::value_parser!(u32).range(1..))]
+    gateway_max_connections: u32,
 }
 
 #[derive(Parser)]
@@ -139,6 +147,10 @@ async fn run(a: RunArgs) -> Result<()> {
             drain: Duration::from_secs(a.drain),
             app_probes: serde_json::from_str(&a.app_probes).context("parse PLEXUS_APP_PROBES")?,
             cert_dir: a.cert_dir,
+            gateway_limits: GatewayLimits {
+                idle_timeout: Duration::from_secs(a.gateway_idle_seconds),
+                max_connections: usize::try_from(a.gateway_max_connections)?,
+            },
         },
         shutdown_signal(),
     )

@@ -19,6 +19,26 @@ use crate::http::{self, Edge, HttpCtx};
 
 /// How often a credential's files are re-read, at most.
 pub const RELOAD_CHECK: Duration = Duration::from_secs(5);
+
+/// Limits for connections on gateway listeners, which come from outside the mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayLimits {
+    /// A connection with no request in progress for this long is closed,
+    /// including one that has not completed its first request headers.
+    pub idle_timeout: Duration,
+    /// Connections each gateway listener holds at once; further ones are
+    /// closed as soon as they are accepted.
+    pub max_connections: usize,
+}
+
+impl Default for GatewayLimits {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Duration::from_secs(30),
+            max_connections: 10_000,
+        }
+    }
+}
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CERT_FILE: &str = "tls.crt";
 const KEY_FILE: &str = "tls.key";

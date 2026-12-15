@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::config::{Config, ListenerCfg, ListenerKind, OutboundTarget};
 use crate::http::{self, HttpCtx};
-use crate::metrics::TcpLabels;
+use crate::metrics::{ListenerLabels, TcpLabels};
 use crate::{ProxyState, inbound};
 
 pub fn spawn(
@@ -19,13 +20,34 @@ pub fn spawn(
     cfg: Arc<ArcSwap<ListenerCfg>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        // Gateway connections each hold a slot for their whole life.
+        let slots = Arc::new(Semaphore::new(state.gateway_limits.max_connections));
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
+                    let cfg = cfg.load_full();
+                    let slot = if matches!(cfg.kind, ListenerKind::Gateway { .. }) {
+                        let Ok(slot) = slots.clone().try_acquire_owned() else {
+                            state
+                                .metrics
+                                .connections_overflow
+                                .get_or_create(&ListenerLabels {
+                                    listener: cfg.name.clone(),
+                                })
+                                .inc();
+                            tracing::debug!(listener = %cfg.name, %peer, "connection cap reached; closing");
+                            continue;
+                        };
+                        Some(slot)
+                    } else {
+                        None
+                    };
                     let _ = stream.set_nodelay(true);
                     let state = state.clone();
-                    let cfg = cfg.load_full();
-                    tokio::spawn(async move { dispatch(state, cfg, stream, peer).await });
+                    tokio::spawn(async move {
+                        dispatch(state, cfg, stream, peer).await;
+                        drop(slot);
+                    });
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "accept failed");

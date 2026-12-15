@@ -55,6 +55,7 @@ pub struct Metrics {
     pub tcp_connections: Family<TcpLabels, Counter>,
     pub authz_denied: Family<ListenerLabels, Counter>,
     pub jwt_rejected: Family<ListenerLabels, Counter>,
+    pub connections_overflow: Family<ListenerLabels, Counter>,
     pub config_version: Family<VersionLabels, Gauge>,
     pub config_nacks: Counter,
     pub cert_expiry: Gauge,
@@ -75,6 +76,7 @@ impl Default for Metrics {
         let tcp_connections = Family::<TcpLabels, Counter>::default();
         let authz_denied = Family::<ListenerLabels, Counter>::default();
         let jwt_rejected = Family::<ListenerLabels, Counter>::default();
+        let connections_overflow = Family::<ListenerLabels, Counter>::default();
         let config_version = Family::<VersionLabels, Gauge>::default();
         let config_nacks = Counter::default();
         let cert_expiry = Gauge::default();
@@ -119,6 +121,11 @@ impl Default for Metrics {
             jwt_rejected.clone(),
         );
         registry.register(
+            "plexus_connections_overflow",
+            "Gateway connections closed at accept because the listener was at its cap",
+            connections_overflow.clone(),
+        );
+        registry.register(
             "plexus_config_version_info",
             "Applied config version",
             config_version.clone(),
@@ -143,6 +150,7 @@ impl Default for Metrics {
             tcp_connections,
             authz_denied,
             jwt_rejected,
+            connections_overflow,
             config_version,
             config_nacks,
             cert_expiry,
