@@ -1,4 +1,4 @@
-//! plexus-proxy: the plexus-mesh sidecar (the Envoy role).
+//! plexus-proxy: the plexus-mesh sidecar proxy (mTLS, routing, policy).
 
 pub mod admin;
 pub mod authz;

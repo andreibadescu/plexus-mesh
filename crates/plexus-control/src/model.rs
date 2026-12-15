@@ -55,7 +55,7 @@ impl AppProtocol {
         self != Self::Tcp
     }
 
-    /// Istio-style detection from `appProtocol` or the port name prefix.
+    /// Detects the protocol from `appProtocol` or the port name prefix.
     pub fn detect(app_protocol: Option<&str>, port_name: &str) -> Self {
         let p = app_protocol.unwrap_or(port_name).to_ascii_lowercase();
         if p.starts_with("http2") || p.starts_with("grpc") || p.starts_with("kubernetes.io/h2c") {

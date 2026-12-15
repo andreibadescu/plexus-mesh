@@ -274,7 +274,7 @@ impl ClusterState {
         let now = Instant::now();
         let all = self.endpoints.load();
         let ejected = all.iter().filter(|e| e.is_ejected(now)).count();
-        // Like Envoy, always allow at least one ejection.
+        // Always allow at least one ejection, even when the percentage rounds down to zero.
         let max = (all.len() * o.max_ejection_percent as usize / 100).max(1);
         if ejected >= max || ep.is_ejected(now) {
             return;

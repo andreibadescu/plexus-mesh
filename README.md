@@ -1,9 +1,12 @@
 # plexus-mesh
 
-A service mesh written in Rust, inspired by [Istio](https://istio.io). It has its
-own sidecar proxy in the role of Envoy, its own control plane in the role of istiod,
-its own config protocol (PXDS), a certificate authority and sidecar injection. It
-is the L4/L7 companion to the [plexus](https://github.com/andreibadescu/plexus) CNI.
+A service mesh for Kubernetes, written in Rust. Its sidecar proxy,
+`plexus-proxy`, carries each workload's traffic: it encrypts it with mutual TLS,
+routes and balances HTTP and TCP, and enforces access policies. Its control plane,
+`plexus-control`, watches the cluster, streams each proxy its configuration over
+PXDS (its own gRPC protocol), issues SPIFFE certificates from a built-in CA and
+injects the sidecar into labelled namespaces. It is the L4/L7 companion to the
+[plexus](https://github.com/andreibadescu/plexus) CNI.
 
 > **Status:** MVP. The proxy, control plane, CA and injector work locally and on
 > kind. The current specs are in [`openspec/specs`](openspec/specs). The MVP
@@ -115,10 +118,10 @@ spec:
 
 ### Policies
 
-`AccessPolicy` works like Istio's AuthorizationPolicy at L4, and `MtlsPolicy` like
-PeerAuthentication. A matching `DENY` wins. When any `ALLOW` policy selects a
-workload, only matching connections are admitted. Policies in `plexus-system`
-apply mesh-wide.
+`AccessPolicy` decides which callers may connect to the selected workloads, and
+`MtlsPolicy` sets their mTLS mode. A matching `DENY` wins. When any `ALLOW` policy
+selects a workload, only matching connections are admitted. Policies in
+`plexus-system` apply mesh-wide.
 
 ```yaml
 apiVersion: mesh.plexus.dev/v1alpha1
@@ -189,8 +192,8 @@ Everything else runs in the pinned dev container (`tools/dev`) inside the
 `plexus-mesh` Colima profile. The container has no network unless `--net` is given.
 
 ```sh
-colima start --profile plexus-mesh --cpu 6 --memory 8 --vm-type vz \
-  --mount "$HOME/p/plexus-mesh:w" --mount "$HOME/p/project-starter" --activate=false
+colima start --profile plexus-mesh --cpu 4 --memory 4 --vm-type vz \
+  --mount "$HOME/p/stack/plexus-mesh:w" --mount "$HOME/p/project-starter" --activate=false
 export DOCKER_CONTEXT=colima-plexus-mesh
 scripts/dev --net cargo fetch --locked        # downloads only
 scripts/dev --net cargo deny fetch db         # advisory database for ./check security

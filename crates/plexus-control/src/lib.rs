@@ -1,4 +1,4 @@
-//! plexus-control: the plexus-mesh control plane (the istiod role).
+//! plexus-control: the plexus-mesh control plane (model, PXDS, CA and injector).
 
 pub mod auth;
 pub mod ca_store;

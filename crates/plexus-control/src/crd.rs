@@ -7,7 +7,7 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Routing rules for traffic to one or more services (the Istio VirtualService role).
+/// Routing rules for traffic to one or more services.
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[kube(
     group = "mesh.plexus.dev",
@@ -92,7 +92,7 @@ pub struct Retries {
     pub retry_on: Option<String>,
 }
 
-/// Traffic policy for one service (the Istio DestinationRule role).
+/// Traffic policy for one service.
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[kube(
     group = "mesh.plexus.dev",
@@ -173,7 +173,7 @@ impl WorkloadSelector {
     }
 }
 
-/// Who may connect to the selected workloads (the Istio AuthorizationPolicy role, L4).
+/// Who may connect to the selected workloads, checked per connection.
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
 #[kube(
     group = "mesh.plexus.dev",
@@ -224,7 +224,7 @@ pub struct AccessSource {
     pub namespaces: Vec<String>,
 }
 
-/// mTLS mode for a namespace or selected workloads (the Istio PeerAuthentication role).
+/// mTLS mode for a namespace or selected workloads.
 #[derive(CustomResource, Deserialize, Serialize, Clone, Debug, PartialEq, JsonSchema)]
 #[kube(
     group = "mesh.plexus.dev",

@@ -20,7 +20,7 @@ spec:
         description: Auto-generated derived type for TrafficRouteSpec via `CustomResource`
         properties:
           spec:
-            description: Routing rules for traffic to one or more services (the Istio VirtualService role).
+            description: Routing rules for traffic to one or more services.
             properties:
               hosts:
                 description: 'Services this route applies to: `name`, `name.namespace` or the full DNS name.'
@@ -141,7 +141,7 @@ spec:
         description: Auto-generated derived type for DestinationPolicySpec via `CustomResource`
         properties:
           spec:
-            description: Traffic policy for one service (the Istio DestinationRule role).
+            description: Traffic policy for one service.
             properties:
               connectionPool:
                 nullable: true
@@ -238,7 +238,7 @@ spec:
         description: Auto-generated derived type for AccessPolicySpec via `CustomResource`
         properties:
           spec:
-            description: Who may connect to the selected workloads (the Istio AuthorizationPolicy role, L4).
+            description: Who may connect to the selected workloads, checked per connection.
             properties:
               action:
                 default: ALLOW
@@ -320,7 +320,7 @@ spec:
         description: Auto-generated derived type for MtlsPolicySpec via `CustomResource`
         properties:
           spec:
-            description: mTLS mode for a namespace or selected workloads (the Istio PeerAuthentication role).
+            description: mTLS mode for a namespace or selected workloads.
             properties:
               mode:
                 enum:
