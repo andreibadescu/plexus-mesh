@@ -1,0 +1,32 @@
+#!/bin/sh
+# Release steps, run by .github/workflows/release.yml and locally the same way.
+#   scripts/release version vX.Y.Z
+#       Print X.Y.Z if the tag matches Cargo.toml and a CHANGELOG.md section, else fail.
+set -eu
+root=$(cd -P "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+fail() { printf 'release: %s\n' "$*" >&2; exit 1; }
+usage() {
+    sed -n '2,/^set -eu/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+version() {
+    tag=$1
+    v=${tag#v}
+    [ "$v" != "$tag" ] || fail "tag $tag does not start with v"
+    printf '%s\n' "$v" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' ||
+        fail "tag $tag is not vX.Y.Z"
+    cargo=$(awk -F'"' '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 }
+        p && /^version = / { print $2; exit }' Cargo.toml)
+    [ "$cargo" = "$v" ] || fail "tag $tag does not match the workspace version in Cargo.toml ($cargo)"
+    awk -v h="## [$v]" 'substr($0, 1, length(h)) == h && substr($0, length(h) + 1, 1) ~ /^( |)$/ { f = 1 }
+        END { exit !f }' CHANGELOG.md ||
+        fail "CHANGELOG.md has no section ## [$v]"
+    printf '%s\n' "$v"
+}
+
+case "${1-}:$#" in
+    version:2) version "$2" ;;
+    *) usage ;;
+esac

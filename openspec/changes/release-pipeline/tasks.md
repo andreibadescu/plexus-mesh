@@ -11,7 +11,7 @@
 
 ## 2. Release
 
-- [ ] 2.1 `CHANGELOG.md` with 0.1.0; `scripts/release version`
+- [x] 2.1 `CHANGELOG.md` with 0.1.0; `scripts/release version`
 - [ ] 2.2 `scripts/release images`, `manifests`, `publish` (with
   `RELEASE_DRY_RUN=1`) and `github`; release notes template
 - [ ] 2.3 `.github/workflows/release.yml`; action SHAs and release dates
