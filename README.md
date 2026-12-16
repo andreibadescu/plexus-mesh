@@ -716,6 +716,7 @@ would run.
 | Ambient (done) | Node-level L4 proxy for pods without a sidecar on plexus CNI nodes: the node proxy and its control plane side ([ambient-node-proxy](openspec/changes/archive/2026-12-15-ambient-node-proxy/proposal.md)), capture, the DaemonSet, ambient pods in Kubernetes and the kind check on plexus ([ambient-capture](openspec/changes/archive/2026-12-15-ambient-capture/proposal.md)) |
 | Ambient hardening (done) | Spoofed sources dropped before every other capture rule, the node proxy's ports closed to pods and the network, ambient only with the wait container and IPv4 addresses, host network for the node proxy only ([harden-ambient](openspec/changes/archive/2026-12-15-harden-ambient/proposal.md)) |
 | Ambient wait and scanner scope (done) | Ambient only with the wait container the webhook adds (proxy image repository, its own command, exactly `ambient-wait`, not restartable), UDP to the node proxy's ports dropped too, each Trivy exception scoped to its own manifest ([ambient-wait-and-scanner-scope](openspec/changes/archive/2026-12-15-ambient-wait-and-scanner-scope/proposal.md)) |
+| v0.1 release (done) | CI on every push and pull request with the kind test, signed multi-architecture images with SBOMs and provenance on GHCR, release manifests pinned by digest ([release-pipeline](openspec/changes/archive/2026-12-16-release-pipeline/proposal.md)) |
 
 ### Next
 
