@@ -5,7 +5,7 @@
 - [x] 1.1 `scripts/dev` runs as the calling user on Linux; the dev image's
   home, cargo, target and cache directories are writable by any user;
   actionlint 1.7.12 (checksum pinned) in the dev image
-- [ ] 1.2 `quality`: actionlint on the workflows, shellcheck on
+- [x] 1.2 `quality`: actionlint on the workflows, shellcheck on
   `scripts/release`; a repository test (`plexus-control`,
   `tests/workflows.rs`) that every action is pinned by commit and every job
   has its own permissions, with negative controls
@@ -18,13 +18,13 @@
 - [x] 2.3 The proxy image on Alpine (iptables, iproute2-minimal, nftables
   pinned by version); binaries built with cargo-auditable so the SBOMs list
   their crates; the image gate passes for the three images
-- [ ] 2.4 `.github/workflows/release.yml`; action SHAs and release dates
+- [x] 2.4 `.github/workflows/release.yml`; action SHAs and release dates
   checked against GitHub
 
 ## 3. Continuous verification
 
-- [ ] 3.1 `test/kind/run.sh` with `PLEXUS_KIND_HOST=local` for CI runners
-- [ ] 3.2 `.github/workflows/verify.yml`: checks, security checks, kind
+- [x] 3.1 `test/kind/run.sh` with `PLEXUS_KIND_HOST=local` for CI runners
+- [x] 3.2 `.github/workflows/verify.yml`: checks, security checks, kind
 
 ## 4. Docs and evidence
 

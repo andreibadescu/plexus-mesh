@@ -7,17 +7,38 @@
 # The cluster's CNI is plexus, built from a pinned commit of its repository
 # (PLEXUS_CNI_REPO, default ../plexus next to this checkout), which is only
 # read with `git archive`.
+#
+# On a CI runner, which is itself a disposable VM, PLEXUS_KIND_HOST=local builds the
+# images with the runner's Docker and runs the same in-VM script there with sudo.
 set -eu
 root=$(cd -P "$(dirname "$0")/../.." && pwd -P)
 vm=${PLEXUS_KIND_VM:-plexus-mesh-kind}
-context=${DOCKER_CONTEXT:-colima-plexus-mesh}
+host=${PLEXUS_KIND_HOST:-lima}
+os=$(uname -s)
+case "${host}" in
+    lima) context=${DOCKER_CONTEXT:-colima-plexus-mesh} ;;
+    local)
+        # kind then runs as root on this machine: only on a disposable CI runner.
+        if [ "${os}" != Linux ] || [ "${CI:-}" != true ]; then
+            echo 'PLEXUS_KIND_HOST=local runs only on a Linux CI runner (CI=true)' >&2
+            exit 1
+        fi
+        context=${DOCKER_CONTEXT:-default} ;;
+    *) echo "Unknown PLEXUS_KIND_HOST ${host}: use lima or local" >&2; exit 1 ;;
+esac
 cni_repo=${PLEXUS_CNI_REPO:-${root}/../plexus}
 cni_rev=c2ad7e2d305074e587faddd4a3ebec467e051e6c
 out=${root}/.artifacts/kind
 mkdir -p "${out}"
 
+dir=
 cleanup() {
-    limactl delete --force "${vm}" >/dev/null 2>&1 || true
+    if [ "${host}" = lima ]; then
+        limactl delete --force "${vm}" >/dev/null 2>&1 || true
+    elif [ -n "${dir}" ]; then
+        sudo "${dir}/kind" delete cluster --name plexus >/dev/null 2>&1 || true
+        sudo rm -rf "${dir}"
+    fi
     rm -f "${out}/images.tar" "${out}/plexus.yaml"
 }
 trap cleanup EXIT
@@ -40,15 +61,23 @@ shasum -a 256 "${out}/images.tar"
 docker --context "${context}" image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep '^plexus-.*:dev '
 echo "plexus CNI ${cni_rev} as ${cni_image}"
 
+set -- "${out}/images.tar" "${out}/plexus.yaml" "${root}/deploy/crds.yaml" \
+    "${root}/deploy/plexus-control.yaml" "${root}/deploy/plexus-node.yaml" \
+    "${root}/deploy/plexus-ingress.yaml" "${root}/deploy/plexus-egress.yaml" "${root}/test/kind/demo.yaml" \
+    "${root}/test/kind/ambient.yaml" "${root}/test/kind/cluster.yaml" "${root}/test/kind/in-vm.sh"
+
+if [ "${host}" = local ]; then
+    dir=$(mktemp -d)
+    cp "$@" "${dir}/"
+    sudo sh "${dir}/in-vm.sh"
+    exit 0
+fi
+
 limactl create --tty=false --name "${vm}" --mount-none --cpus 4 --memory 6 --disk 30 template:docker-rootful
 limactl start --tty=false "${vm}"
 mounts=$(limactl list "${vm}" --format '{{len .Config.Mounts}}')
 [ "${mounts}" = 0 ] || { echo "VM ${vm} has host mounts" >&2; exit 1; }
 
 limactl shell --workdir / "${vm}" mkdir -p /tmp/plexus
-limactl copy "${out}/images.tar" "${out}/plexus.yaml" "${root}/deploy/crds.yaml" \
-    "${root}/deploy/plexus-control.yaml" "${root}/deploy/plexus-node.yaml" \
-    "${root}/deploy/plexus-ingress.yaml" "${root}/deploy/plexus-egress.yaml" "${root}/test/kind/demo.yaml" \
-    "${root}/test/kind/ambient.yaml" "${root}/test/kind/cluster.yaml" "${root}/test/kind/in-vm.sh" \
-    "${vm}:/tmp/plexus/"
+limactl copy "$@" "${vm}:/tmp/plexus/"
 limactl shell --workdir / "${vm}" sudo sh /tmp/plexus/in-vm.sh

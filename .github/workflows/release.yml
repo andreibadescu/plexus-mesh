@@ -1,0 +1,115 @@
+# A tag vX.Y.Z publishes the proxy, control plane and echo images for linux/amd64 and
+# linux/arm64 to GHCR: each image through ./check image on its architecture's runner, one
+# index per image signed keylessly with cosign, each architecture's SBOM as a signed
+# attestation, build provenance for every index, and a GitHub release with the deploy
+# manifests pinned to the index digests, the SBOMs and SHA256SUMS. See scripts/release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+# One release at a time; a second tag waits instead of racing for the same tags.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  images:
+    name: Images (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read # check out the tagged commit
+      packages: write # push the per-architecture images to GHCR
+    env:
+      TAG: ${{ github.ref_name }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, check and push
+        run: |
+          version=$(scripts/release version "$TAG")
+          scripts/dev --net cargo fetch --locked
+          scripts/release images "$version" build push
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.arch }}
+          path: build/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the GitHub release
+      packages: write # push the indexes, signatures and attestations to GHCR
+      id-token: write # keyless signing with the workflow's identity
+      attestations: write # build provenance attestations
+    env:
+      TAG: ${{ github.ref_name }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: build
+          merge-multiple: true
+      - name: Install cosign
+        run: |
+          curl -fsSL --proto '=https' -o /tmp/cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  /tmp/cosign" | sha256sum -c -
+          sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
+          rm /tmp/cosign
+      - name: Publish images
+        id: publish
+        run: |
+          version=$(scripts/release version "$TAG")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          scripts/release publish "$version" build dist
+      - name: Provenance of plexus-proxy
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.registry }}/plexus-proxy
+          subject-digest: ${{ steps.publish.outputs.proxy }}
+          push-to-registry: true
+          create-storage-record: false # only for organisation repositories
+      - name: Provenance of plexus-control
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.registry }}/plexus-control
+          subject-digest: ${{ steps.publish.outputs.control }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Provenance of plexus-echo
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.registry }}/plexus-echo
+          subject-digest: ${{ steps.publish.outputs.echo }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Provenance of the release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Create the GitHub release
+        env:
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.publish.outputs.version }}
+        run: scripts/release github "$VERSION" dist

@@ -15,6 +15,7 @@ strict_lint() {
     markdownlint-cli2 '**/*.md' '#tools/dev/node'
     shellcheck scripts/dev scripts/release tools/dev/fetch.sh test/kind/*.sh
     hadolint tools/dev/Dockerfile deploy/Dockerfile
+    actionlint
 }
 project_tests() {
     cargo test --locked --workspace --quiet

@@ -1,0 +1,57 @@
+# Every push to main and every pull request: all checks and the security checks in the dev
+# container, and the kind end-to-end test on the runner, which is itself a disposable VM.
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read # check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/dev --net cargo fetch --locked
+      - run: scripts/dev ./check
+      - run: scripts/dev --net cargo deny fetch db
+      - run: scripts/dev --net ./check security
+
+  kind:
+    name: Kubernetes end to end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read # check out the code and the plexus CNI
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plexus-mesh
+          persist-credentials: false
+      # The CNI commit is pinned in one place, test/kind/run.sh.
+      - name: Find the plexus CNI commit
+        id: cni
+        run: echo "rev=$(sed -n 's/^cni_rev=//p' plexus-mesh/test/kind/run.sh)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: andreibadescu/plexus
+          ref: ${{ steps.cni.outputs.rev }}
+          path: plexus
+          persist-credentials: false
+      - name: Run the kind test
+        working-directory: plexus-mesh
+        env:
+          PLEXUS_KIND_HOST: local
+        run: test/kind/run.sh
