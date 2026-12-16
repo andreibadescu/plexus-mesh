@@ -11,6 +11,8 @@ case $(dpkg --print-architecture) in
         rtk_sum=82c3f2e3e60dc11f7e2c55656ca262fd52108ebe521f5cd3cae90c6a17691dc9
         hadolint=arm64
         hadolint_sum=1456de767eff1cdd566a4a2f73d600f98d9f7af7e010212de98b40a02e02802e
+        actionlint=arm64
+        actionlint_sum=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
         node=arm64
         node_sum=99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd833915e872b ;;
     amd64)
@@ -22,6 +24,8 @@ case $(dpkg --print-architecture) in
         rtk_sum=cdef84131115926a1a9c42aa4ec24cdadfac430d757f90424d3c07876aa83163
         hadolint=x86_64
         hadolint_sum=a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
+        actionlint=amd64
+        actionlint_sum=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         node=x64
         node_sum=9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1 ;;
     *) echo 'Unsupported architecture' >&2; exit 1 ;;
@@ -42,5 +46,7 @@ get rtk.tgz "https://github.com/rtk-ai/rtk/releases/download/v1.3.0/rtk-$rtk.tar
 tar -xzf rtk.tgz -C /out/bin rtk
 get /out/bin/hadolint "https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-$hadolint" "$hadolint_sum"
 chmod 0755 /out/bin/hadolint
+get actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_$actionlint.tar.gz" "$actionlint_sum"
+tar -xzf actionlint.tgz -C /out/bin actionlint
 get node.txz "https://nodejs.org/dist/v26.14.0/node-v26.14.0-linux-$node.tar.xz" "$node_sum"
 tar -xJf node.txz --strip-components=1 -C /out/node

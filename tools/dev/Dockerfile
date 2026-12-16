@@ -42,7 +42,8 @@ RUN npm ci --ignore-scripts --no-audit --no-fund --loglevel=error \
 RUN git config --system --add safe.directory /workspace \
     && useradd --create-home --uid 1000 --shell /bin/sh dev \
     && mkdir -p /home/dev/.cargo/registry /home/dev/target /home/dev/.cache \
-    && chown -R dev:dev /home/dev
+    && chown -R dev:dev /home/dev \
+    && chmod 0777 /home/dev /home/dev/.cargo /home/dev/.cargo/registry /home/dev/target /home/dev/.cache
 ENV CARGO_HOME=/home/dev/.cargo \
     CARGO_TARGET_DIR=/home/dev/target \
     TRIVY_CACHE_DIR=/home/dev/.cache/trivy \

@@ -34,9 +34,18 @@ if [ -n "$prefs" ] && [ -f "$prefs" ]; then
     set -- --mount "type=bind,src=$prefs,dst=/run/project-starter/PREFERENCES.md,readonly" "$@"
 fi
 if [ -t 0 ] && [ -t 1 ]; then set -- -it "$@"; fi
+# On Linux (CI runners) bind mounts keep numeric owners, so run as the calling user to
+# write the checkout; Colima maps ownership on the Mac, so the image's dev user works there.
+user=dev
+os=$(uname -s)
+if [ "$os" = Linux ]; then
+    uid=$(id -u)
+    gid=$(id -g)
+    user=$uid:$gid
+fi
 
 exec docker run --rm --label change=plexus-mesh/dev \
-    --network "$network" --user dev --cap-drop ALL --security-opt no-new-privileges \
+    --network "$network" --user "$user" --env HOME=/home/dev --cap-drop ALL --security-opt no-new-privileges \
     --cpus 2 --pids-limit 4096 \
     --env STARTER_WORKSPACE=1 --env CARGO_NET_OFFLINE="$offline" --workdir /workspace \
     --mount "type=bind,src=$root,dst=/workspace" \

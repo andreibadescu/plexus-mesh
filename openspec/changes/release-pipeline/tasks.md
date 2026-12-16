@@ -2,7 +2,7 @@
 
 ## 1. Checks
 
-- [ ] 1.1 `scripts/dev` runs as the calling user on Linux; the dev image's
+- [x] 1.1 `scripts/dev` runs as the calling user on Linux; the dev image's
   home, cargo, target and cache directories are writable by any user;
   actionlint 1.7.12 (checksum pinned) in the dev image
 - [ ] 1.2 `quality`: actionlint on the workflows, shellcheck on
