@@ -2,6 +2,19 @@
 # Release steps, run by .github/workflows/release.yml and locally the same way.
 #   scripts/release version vX.Y.Z
 #       Print X.Y.Z if the tag matches Cargo.toml and a CHANGELOG.md section, else fail.
+#   scripts/release images VERSION OUT [push]
+#       Build the proxy, control and echo images for the Docker engine's architecture,
+#       pass each through ./check image and copy its SBOM to OUT/ARCH/IMAGE.cdx.json.
+#       With push, push IMAGE:VERSION-ARCH to GHCR and write OUT/ARCH/IMAGE.digest.
+#   scripts/release publish VERSION BUILDS DIST
+#       From BUILDS/{amd64,arm64}: one signed index per image tagged VERSION, X.Y and
+#       latest, SBOM attestations, pinned manifests, SHA256SUMS and its cosign bundle.
+#       Writes DIST/digests and, in CI, the index digests to GITHUB_OUTPUT.
+#   scripts/release manifests VERSION CONTROL_DIGEST PROXY_DIGEST DIST
+#       Write the deploy manifests to DIST with the images pinned by digest.
+#   scripts/release github VERSION DIST
+#       Create the GitHub release for vVERSION with the files publish wrote.
+# RELEASE_DRY_RUN=1 prints the registry, cosign and gh commands instead of running them.
 set -eu
 root=$(cd -P "$(dirname "$0")/.." && pwd -P)
 cd "$root"
@@ -11,12 +24,62 @@ usage() {
     exit 2
 }
 
+repository=${GITHUB_REPOSITORY:-andreibadescu/plexus-mesh}
+owner=$(printf '%s' "${repository%%/*}" | tr '[:upper:]' '[:lower:]')
+registry=ghcr.io/$owner
+images='proxy control echo'
+arches='amd64 arm64'
+dry=${RELEASE_DRY_RUN:-}
+
+# Commands with side effects outside this checkout.
+run() {
+    if [ -n "$dry" ]; then printf '+ %s\n' "$*"; else "$@"; fi
+}
+login() {
+    if [ -n "$dry" ]; then
+        printf '+ docker login ghcr.io -u %s --password-stdin\n' "${GITHUB_ACTOR:-ACTOR}"
+        return
+    fi
+    printf '%s' "${GITHUB_TOKEN:?}" | docker login ghcr.io -u "${GITHUB_ACTOR:?}" --password-stdin
+}
+sum256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        s=$(sha256sum < "$1")
+    else
+        s=$(shasum -a 256 < "$1")
+    fi
+    printf '%s\n' "${s%% *}"
+}
+# need_match VALUE ERE MESSAGE: fail with MESSAGE unless all of VALUE matches ERE.
+need_match() {
+    n=$(printf '%s\n' "$1" | grep -Ecx "$2" || true)
+    [ "$n" = 1 ] || fail "$3"
+}
+need_version() { need_match "$1" '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' "$2"; }
+need_digest() { need_match "$1" 'sha256:[0-9a-f]{64}' "$2"; }
+absolute() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    esac
+}
+# The digest of what a reference names (an index or a manifest).
+digest_of() {
+    if [ -n "$dry" ]; then
+        printf '%s' "$1" > "$tmp/ref"
+        fake=$(sum256 "$tmp/ref")
+        printf 'sha256:%s\n' "$fake"
+        return
+    fi
+    docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' > "$tmp/manifest.json"
+    jq -er .digest "$tmp/manifest.json"
+}
+
 version() {
     tag=$1
     v=${tag#v}
     [ "$v" != "$tag" ] || fail "tag $tag does not start with v"
-    printf '%s\n' "$v" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' ||
-        fail "tag $tag is not vX.Y.Z"
+    need_version "$v" "tag $tag is not vX.Y.Z"
     cargo=$(awk -F'"' '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 }
         p && /^version = / { print $2; exit }' Cargo.toml)
     [ "$cargo" = "$v" ] || fail "tag $tag does not match the workspace version in Cargo.toml ($cargo)"
@@ -26,7 +89,181 @@ version() {
     printf '%s\n' "$v"
 }
 
+build_images() {
+    v=$1
+    out=$(absolute "$2")
+    push=$3
+    need_version "$v" "version $v is not X.Y.Z"
+    if [ -n "$push" ] && { [ -z "${GITHUB_TOKEN:-}" ] || [ -z "${GITHUB_ACTOR:-}" ]; }; then
+        fail 'push needs GITHUB_TOKEN and GITHUB_ACTOR'
+    fi
+    engine=$(docker info --format '{{.Architecture}}')
+    case "$engine" in
+        aarch64 | arm64) arch=arm64 ;;
+        x86_64 | amd64) arch=amd64 ;;
+        *) fail "unsupported Docker architecture $engine" ;;
+    esac
+    revision=$(git rev-parse HEAD)
+    work=.artifacts/release
+    if [ -L .artifacts ] || [ -L "$work" ]; then fail 'refusing a linked output directory'; fi
+    mkdir -p "$work" "$out/$arch"
+    for name in $images; do
+        docker build -q -f deploy/Dockerfile --target "$name" \
+            --label "org.opencontainers.image.source=https://github.com/$repository" \
+            --label "org.opencontainers.image.version=$v" \
+            --label "org.opencontainers.image.revision=$revision" \
+            --label org.opencontainers.image.licenses=Apache-2.0 \
+            -t "plexus-$name:release" . >/dev/null
+        archive=$work/plexus-$name.tar
+        docker save -o "$archive" "plexus-$name:release"
+        # The release gate: every project check, then the image scans and its SBOM.
+        scripts/dev --net ./check image "$archive"
+        hash=$(sum256 "$archive")
+        mv ".artifacts/$hash.cdx.json" "$out/$arch/plexus-$name.cdx.json"
+        rm -f "$archive"
+    done
+    echo "Built and checked $images for $arch; SBOMs in $out/$arch"
+    [ -n "$push" ] || return 0
+    login
+    for name in $images; do
+        ref=$registry/plexus-$name:$v-$arch
+        docker tag "plexus-$name:release" "$ref"
+        docker push -q "$ref" >/dev/null
+        digest=$(digest_of "$ref")
+        need_digest "$digest" "no digest for $ref"
+        printf '%s\n' "$digest" > "$out/$arch/plexus-$name.digest"
+        echo "Pushed $ref@$digest"
+    done
+}
+
+manifests() {
+    v=$1
+    control=$2
+    proxy=$3
+    dist=$4
+    need_version "$v" "version $v is not X.Y.Z"
+    need_digest "$control" "control plane digest $control is not sha256:<64 hex digits>"
+    need_digest "$proxy" "proxy digest $proxy is not sha256:<64 hex digits>"
+    control_ref=$registry/plexus-control:$v@$control
+    proxy_ref=$registry/plexus-proxy:$v@$proxy
+    mkdir -p "$dist"
+    render=$(mktemp -d "$dist/.render.XXXXXX")
+    for f in crds plexus-control plexus-node plexus-ingress plexus-egress; do
+        sed -e "s#plexus-control:dev#$control_ref#g" -e "s#plexus-proxy:dev#$proxy_ref#g" \
+            "deploy/$f.yaml" > "$render/$f.yaml"
+    done
+    # Every image a manifest names is pinned, or set by the injector (auto).
+    bad=$(awk -v c="$control_ref" -v p="$proxy_ref" '
+        /:dev([^[:alnum:]_.-]|$)/ { print FILENAME ": " $0; next }
+        /^[[:space:]]*(- )?image:/ { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/[[:space:]]+#.*/, "", v)
+            if (v != "auto" && v != c && v != p) print FILENAME ": " $0 }
+        prev ~ /name:[[:space:]]*PLEXUS_PROXY_IMAGE[[:space:]]*$/ { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v)
+            if (v != p) print FILENAME ": " $0 }
+        { prev = $0 }' "$render"/*.yaml)
+    if [ -n "$bad" ] || ! cmp -s deploy/crds.yaml "$render/crds.yaml" ||
+        ! grep -q "image: $control_ref\$" "$render/plexus-control.yaml" ||
+        ! grep -q "value: $proxy_ref\$" "$render/plexus-control.yaml" ||
+        ! grep -q "image: $proxy_ref\$" "$render/plexus-node.yaml"; then
+        rm -rf "$render"
+        fail "manifests not pinned as expected:
+$bad"
+    fi
+    mv "$render"/*.yaml "$dist/"
+    rmdir "$render"
+}
+
+publish() {
+    v=$1
+    builds=$(absolute "$2")
+    dist=$(absolute "$3")
+    case "$dist" in
+        / | "$root" | "$root"/ | "${HOME:-/}") fail "refusing to replace $dist" ;;
+        *) ;;
+    esac
+    need_version "$v" "version $v is not X.Y.Z"
+    for name in $images; do
+        for arch in $arches; do
+            d=$builds/$arch/plexus-$name.digest
+            s=$builds/$arch/plexus-$name.cdx.json
+            [ -s "$d" ] || fail "missing $d"
+            [ -s "$s" ] || fail "missing $s"
+            value=$(cat "$d")
+            need_digest "$value" "$d holds no sha256 digest"
+        done
+    done
+    if [ -z "$dry" ]; then
+        for tool in docker jq cosign; do
+            command -v "$tool" >/dev/null 2>&1 || fail "missing $tool"
+        done
+    fi
+    rm -rf "$dist"
+    mkdir -p "$dist"
+    login
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then printf 'registry=%s\n' "$registry" >> "$GITHUB_OUTPUT"; fi
+    for name in $images; do
+        image=$registry/plexus-$name
+        set --
+        for arch in $arches; do
+            digest=$(cat "$builds/$arch/plexus-$name.digest")
+            set -- "$@" "$image@$digest"
+            cp "$builds/$arch/plexus-$name.cdx.json" "$dist/plexus-$name-$v-$arch.cdx.json"
+            # Each architecture's SBOM, as a signed attestation on the image nodes pull.
+            run cosign attest --yes --type cyclonedx \
+                --predicate "$builds/$arch/plexus-$name.cdx.json" "$image@$digest"
+            printf 'plexus-%s-%s=%s\n' "$name" "$arch" "$digest" >> "$dist/digests"
+        done
+        run docker buildx imagetools create -t "$image:$v" -t "$image:${v%.*}" -t "$image:latest" "$@"
+        index=$(digest_of "$image:$v")
+        need_digest "$index" "no index digest for $image:$v"
+        run cosign sign --yes "$image@$index"
+        printf 'plexus-%s=%s\n' "$name" "$index" >> "$dist/digests"
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then printf '%s=%s\n' "$name" "$index" >> "$GITHUB_OUTPUT"; fi
+        echo "Published $image:$v ($index)"
+    done
+    control=$(sed -n 's/^plexus-control=//p' "$dist/digests")
+    proxy=$(sed -n 's/^plexus-proxy=//p' "$dist/digests")
+    manifests "$v" "$control" "$proxy" "$dist"
+    (cd "$dist" && sha256sum -- *.yaml *.cdx.json > SHA256SUMS)
+    run cosign sign-blob --yes --bundle "$dist/SHA256SUMS.sigstore.json" "$dist/SHA256SUMS"
+}
+
+github() {
+    v=$1
+    dist=$(absolute "$2")
+    need_version "$v" "version $v is not X.Y.Z"
+    if [ ! -s "$dist/digests" ] || [ ! -s "$dist/SHA256SUMS" ]; then
+        fail "run publish first: no $dist/digests or SHA256SUMS"
+    fi
+    [ -n "$dry" ] || [ -s "$dist/SHA256SUMS.sigstore.json" ] || fail "missing $dist/SHA256SUMS.sigstore.json"
+    notes=$dist/NOTES.md
+    awk -v h="## [$v]" 'index($0, h) == 1 { p = 1; next } p && /^## \[/ { exit } p' CHANGELOG.md > "$notes"
+    [ -s "$notes" ] || fail "CHANGELOG.md has no section ## [$v]"
+    proxy=$(sed -n 's/^plexus-proxy=//p' "$dist/digests")
+    control=$(sed -n 's/^plexus-control=//p' "$dist/digests")
+    echo_digest=$(sed -n 's/^plexus-echo=//p' "$dist/digests")
+    {
+        printf '\n'
+        sed -e '/^<!--/,/-->$/d' -e "s|@VERSION@|$v|g" -e "s|@REGISTRY@|$registry|g" \
+            -e "s|@REPOSITORY@|$repository|g" -e "s|@PROXY@|$proxy|g" -e "s|@CONTROL@|$control|g" \
+            -e "s|@ECHO@|$echo_digest|g" .github/release-notes.md
+        printf '\n'
+        awk -F= -v r="$registry" '$1 ~ /-(amd64|arm64)$/ { n = $1; a = n; sub(/-[a-z0-9]+$/, "", n); sub(/.*-/, "", a)
+            printf "- `%s/%s@%s` (linux/%s)\n", r, n, $2, a }' "$dist/digests"
+    } >> "$notes"
+    set -- "$dist"/*.yaml "$dist"/*.cdx.json "$dist/SHA256SUMS"
+    if [ -s "$dist/SHA256SUMS.sigstore.json" ]; then set -- "$@" "$dist/SHA256SUMS.sigstore.json"; fi
+    run gh release create "v$v" --verify-tag --title "plexus-mesh $v" --notes-file "$notes" "$@"
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 case "${1-}:$#" in
     version:2) version "$2" ;;
+    images:3) build_images "$2" "$3" '' ;;
+    images:4) [ "$4" = push ] || usage; build_images "$2" "$3" push ;;
+    publish:4) publish "$2" "$3" "$4" ;;
+    manifests:5) manifests "$2" "$3" "$4" "$5" ;;
+    github:3) github "$2" "$3" ;;
     *) usage ;;
 esac

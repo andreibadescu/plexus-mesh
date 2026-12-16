@@ -6,15 +6,19 @@
   home, cargo, target and cache directories are writable by any user;
   actionlint 1.7.12 (checksum pinned) in the dev image
 - [ ] 1.2 `quality`: actionlint on the workflows, shellcheck on
-  `scripts/release`; a `plexus-e2e` test that every action is pinned by
-  commit and every job has its own permissions, with negative controls
+  `scripts/release`; a repository test (`plexus-control`,
+  `tests/workflows.rs`) that every action is pinned by commit and every job
+  has its own permissions, with negative controls
 
 ## 2. Release
 
 - [x] 2.1 `CHANGELOG.md` with 0.1.0; `scripts/release version`
-- [ ] 2.2 `scripts/release images`, `manifests`, `publish` (with
+- [x] 2.2 `scripts/release images`, `manifests`, `publish` (with
   `RELEASE_DRY_RUN=1`) and `github`; release notes template
-- [ ] 2.3 `.github/workflows/release.yml`; action SHAs and release dates
+- [ ] 2.3 The proxy image on Alpine (iptables, iproute2-minimal, nftables
+  pinned by version); binaries built with cargo-auditable so the SBOMs list
+  their crates; the image gate passes for the three images
+- [ ] 2.4 `.github/workflows/release.yml`; action SHAs and release dates
   checked against GitHub
 
 ## 3. Continuous verification
