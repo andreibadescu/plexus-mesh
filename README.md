@@ -13,6 +13,7 @@ injects the sidecar into labelled namespaces. It is the L4/L7 companion to the
 > kind. The current specs are in [`openspec/specs`](openspec/specs). The MVP
 > plan and the evidence for each scenario are in
 > [`openspec/changes/archive/2026-12-14-mesh-mvp`](openspec/changes/archive/2026-12-14-mesh-mvp/tasks.md).
+> Releases and their changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## What it does
 
@@ -119,15 +120,32 @@ plexus_tcp_connections_total{listener="inbound",mtls="true",peer_identity="spiff
 ## Install on Kubernetes
 
 Needs Kubernetes 1.29 or later (native sidecars), and 1.32 for ambient mode.
-Build and load the images (`deploy/Dockerfile`, targets `proxy`, `control` and
-`echo`), then:
+Each [release](https://github.com/andreibadescu/plexus-mesh/releases) has the
+manifests with the images pinned by digest, for amd64 and arm64 nodes:
 
 ```sh
-kubectl apply -f deploy/crds.yaml
-kubectl apply -f deploy/plexus-control.yaml
+base=https://github.com/andreibadescu/plexus-mesh/releases/download/v0.1.0
+kubectl apply -f "$base/crds.yaml"
+kubectl apply -f "$base/plexus-control.yaml"
 kubectl -n plexus-system set env deploy/plexus-control PLEXUS_MTLS_MODE=strict  # optional
 kubectl label namespace demo plexus-injection=enabled
 ```
+
+The images are `ghcr.io/andreibadescu/plexus-proxy`, `plexus-control` and
+`plexus-echo` (the test server). Each is signed by the release workflow,
+carries a CycloneDX SBOM per architecture and has build provenance; the
+release notes list the digests and the commands to verify them:
+
+```sh
+cosign verify ghcr.io/andreibadescu/plexus-control:0.1.0 \
+  --certificate-identity https://github.com/andreibadescu/plexus-mesh/.github/workflows/release.yml@refs/tags/v0.1.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/andreibadescu/plexus-control:0.1.0 --repo andreibadescu/plexus-mesh
+```
+
+From source, build and load the images (`deploy/Dockerfile`, targets `proxy`,
+`control` and `echo`) and apply the files in `deploy/`, which name them
+`plexus-proxy:dev` and `plexus-control:dev`.
 
 Opt a pod out with the annotation `plexus.dev/inject: "false"`. Name service ports
 `http`, `http2` or `grpc`, or set `appProtocol`. Other ports are treated as TCP.
@@ -657,6 +675,33 @@ is only read with `git archive`.
 Planned work follows [AGENTS.md](AGENTS.md): one OpenSpec change, an
 independent review, then `./flow NAME ready SHA`.
 
+### CI and releases
+
+[`verify`](.github/workflows/verify.yml) runs on every push to `main` and every
+pull request: `./check` and `./check security` in the dev container, and the
+kind test on the runner, which is a disposable VM itself
+(`PLEXUS_KIND_HOST=local`, refused anywhere but a Linux CI runner), with plexus
+checked out at the commit `test/kind/run.sh` pins.
+
+A signed tag `vX.Y.Z` on a verified commit runs
+[`release`](.github/workflows/release.yml). The tag must match the workspace
+version in `Cargo.toml` and a `## [X.Y.Z]` section of `CHANGELOG.md`. On an
+amd64 and an arm64 runner, [`scripts/release`](scripts/release) builds the three
+images and passes each through `./check image` (every check, then the image
+scans and its SBOM) before pushing it. The publish job joins them into one index
+per image tagged `X.Y.Z`, `X.Y` and `latest`, signs each index with cosign
+(keyless, the workflow's identity), attests each architecture's SBOM and each
+index's build provenance, and creates the GitHub release with the manifests
+pinned to the index digests, the SBOMs and `SHA256SUMS` with its cosign bundle.
+Every action is pinned by commit SHA, and each job gets only the permissions it
+uses; `./check` lints the workflows and tests both rules.
+
+To check the release steps locally: `scripts/release version vX.Y.Z`,
+`scripts/release images X.Y.Z .artifacts/release-test` (build and image gate for
+the Colima profile's architecture, no push), and
+`RELEASE_DRY_RUN=1 scripts/release publish ...`, which prints the commands it
+would run.
+
 ## Roadmap
 
 | Milestone | What it adds |
@@ -680,9 +725,6 @@ Candidates for the next changes, smallest first:
   namespace or service, that node proxies send a destination's traffic to
   over mTLS, giving ambient pods HTTP routes, retries, request rules and JWT
   checks.
-- **Release v0.1**: tag a verified SHA and publish multi-arch images of the
-  proxy, control plane and echo server, signed with an SBOM and provenance,
-  with manifests that pin the image digests.
 - **Multi-cluster**: one root of trust across clusters, endpoints of remote
   clusters' services in PXDS and an east-west gateway that carries mTLS
   between them.
