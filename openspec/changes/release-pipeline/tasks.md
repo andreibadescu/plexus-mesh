@@ -15,7 +15,7 @@
 - [x] 2.1 `CHANGELOG.md` with 0.1.0; `scripts/release version`
 - [x] 2.2 `scripts/release images`, `manifests`, `publish` (with
   `RELEASE_DRY_RUN=1`) and `github`; release notes template
-- [ ] 2.3 The proxy image on Alpine (iptables, iproute2-minimal, nftables
+- [x] 2.3 The proxy image on Alpine (iptables, iproute2-minimal, nftables
   pinned by version); binaries built with cargo-auditable so the SBOMs list
   their crates; the image gate passes for the three images
 - [ ] 2.4 `.github/workflows/release.yml`; action SHAs and release dates

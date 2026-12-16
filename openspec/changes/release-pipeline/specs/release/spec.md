@@ -72,8 +72,8 @@ through `./check image` and push only images that passed.
 
 - **WHEN** `scripts/release images` builds the three images for the Docker
   engine's architecture without pushing
-- **THEN** each passes `./check image` and its CycloneDX SBOM is written
-  next to the build output
+- **THEN** each passes `./check image`, and its CycloneDX SBOM, which lists the
+  crates of its binary, is written next to the build output
 
 ### Requirement: Signed images
 

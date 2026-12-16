@@ -27,6 +27,31 @@ that archive. Archives go under `.artifacts/release/`, which Git ignores,
 so the source scan does not see them. An image is pushed only after all
 three passed.
 
+## The proxy image on Alpine
+
+The proxy image was `debian:trixie-slim` with iptables, iproute2 and
+nftables. The first run of the image gate on it failed with 109 HIGH
+findings, most in packages the proxy never runs (util-linux, systemd
+libraries, ncurses, perl) and many without a fix. Accepting them would
+weaken the gate, so the proxy image is now `alpine:3.25.0`, pinned by
+digest as the plexus image is, with `iptables` 1.8.13 (the nf_tables
+backend, Debian's default too), `iproute2-minimal` 7.3.0 for `ip` and
+`nftables` 1.1.7, each pinned by version. The binary is a static musl
+executable, so nothing else changes. Alpine keeps only the newest build of a
+package per branch: when one is replaced, the build fails, and the pin is
+updated deliberately. The kind test covers `init-iptables`, the node proxy's
+nftables table and its `ip` rules with the new image.
+
+## Crates in the SBOMs
+
+Trivy finds no packages in a stripped Rust binary, so the first SBOMs of the
+control plane and echo images listed nothing, and the proxy's only its
+Alpine packages. The build stage now compiles with `cargo auditable build`
+(cargo-auditable 0.7.8, checksum pinned), which stores each binary's crate
+list in a section that stripping keeps. Trivy reads it: every image's SBOM
+lists the crates of its binary, and the image gate checks them for known
+vulnerabilities as `cargo deny` checks `Cargo.lock`.
+
 ## Signatures, SBOMs and provenance
 
 - cosign v3.1.6 (checksum pinned) signs keylessly with the workflow's OIDC

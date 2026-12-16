@@ -32,6 +32,11 @@ including the kind test.
   attestation, and a GitHub build provenance attestation per index. The
   GitHub release carries the deploy manifests pinned to the index digests,
   the SBOMs, `SHA256SUMS` with a cosign bundle, and its own provenance.
+- The proxy image moves from Debian slim to Alpine, with the same three
+  tools pinned by version, so the image gate passes without accepting
+  findings in packages the proxy does not use.
+- The images' binaries are built with cargo-auditable, so each SBOM lists
+  the crates in its binary and the image scan checks them.
 - `scripts/release` does the work of both release jobs, so the steps run
   and are checked the same way locally (build and image gate, a dry run of
   publishing, manifest rendering, the tag check).
